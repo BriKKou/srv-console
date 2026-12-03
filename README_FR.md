@@ -117,6 +117,7 @@ La configuration est un fichier PHP qui renvoie un tableau. `config/config.examp
 | `disks.ignore` | Points de montage à masquer (`/boot/efi` et les montages internes de Docker sont déjà masqués) |
 | `smart.exclude` | Disques à laisser tranquilles |
 | `backup.status_file` | Chemin du fichier qu'écrit ton job de backup |
+| `images.status_file` | Chemin du fichier qu'écrit ton job de mise à jour des images Docker |
 | `thresholds` | Quand les alertes de disque et de température passent à l'orange et au rouge |
 
 Quelques options lisent aussi l'environnement, surtout pour les tests : `SRV_CONSOLE_CONFIG` (chemin de la config), `SRV_CONSOLE_DATA_DIR` et `SRV_CONSOLE_DEMO=1`. L'assistant root les ignore volontairement.
@@ -178,6 +179,24 @@ mv "$status.tmp" "$status"
 ```
 
 Écris sous un nom temporaire puis renomme, pour que le collecteur ne lise jamais un fichier à moitié écrit. En cas d'échec, écris `"ok": false` et mets la raison dans `detail` (sans guillemets ni retours à la ligne, sauf si tu les échappes) : elle apparaît dans l'alerte. La page lève aussi un avertissement quand le fichier est absent, et un autre quand le dernier succès date de plus de `backup.max_age_hours`, 48 par défaut.
+
+### Mises à jour des images Docker
+
+Même principe pour les images : la page ne télécharge rien, elle lit un fichier JSON écrit par ton propre job de mise à jour.
+
+```json
+{
+  "ok": true,
+  "last_run": "2026-10-31T04:00:05+00:00",
+  "available": ["wiki", "files-db"],
+  "updated": ["media"],
+  "detail": ""
+}
+```
+
+`available` liste les conteneurs dont une image plus récente attend que tu l'appliques : ils portent un badge « MAJ dispo » dans la liste des services et le tableau des conteneurs, et la tuile des mises à jour les compte. Quand les actions sont activées et que le conteneur figure dans `actions.containers`, le badge devient un bouton : après confirmation, le helper root recrée ce seul service Docker Compose sur l'image déjà téléchargée (`docker compose up -d --no-deps`, projet lu dans les labels du conteneur), supprime l'ancienne image sans tag et rafraîchit l'instantané. Le badge disparaît aussi de lui-même si tu mets le conteneur à jour autrement. `updated` liste les conteneurs que ton job a mis à jour à son dernier passage, affichés dans le journal. Les deux contiennent des noms de conteneurs. `ok` et `detail` fonctionnent comme pour le backup : `"ok": false` lève une alerte avec `detail`, et un fichier absent lève un avertissement. Pointe `images.status_file` vers ce fichier.
+
+Un partage courant : laisser le job mettre à jour les conteneurs qui peuvent casser sans conséquence, et seulement télécharger l'image des autres (Home Assistant, une base de données, ton DNS), pour les appliquer toi-même quand tu as le temps.
 
 ## Sécurité
 

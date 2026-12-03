@@ -63,6 +63,15 @@ final class Alerts {
 			}
 		}
 
+		$images = $state['images'] ?? null;
+		if (is_array($images)) {
+			if (!$images['present']) {
+				$add('warn', 'images_missing');
+			} elseif (!$images['ok']) {
+				$add('err', 'images_failed', null, ['detail' => $images['detail'] ?? '']);
+			}
+		}
+
 		foreach ($state['certs'] ?? [] as $cert) {
 			if ($cert['days'] < (int) $config->get('certificates.warn_days', 14)) {
 				$level = $cert['days'] < (int) $config->get('certificates.crit_days', 7) ? 'err' : 'warn';

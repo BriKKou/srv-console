@@ -47,6 +47,7 @@
   "kpi.updates_reboot": "Reboot needed",
   "kpi.updates_sub": "System packages (apt)",
   "kpi.updates_reboot_sub": "A reboot will finish applying updates",
+  "kpi.images_sub": "Docker images to apply: {n}",
 
   "chart.title": "Load over 24 h",
   "chart.cpu": "CPU",
@@ -60,6 +61,10 @@
   "svc.offline": "offline",
   "svc.open": "Open {name}",
   "svc.restart": "Restart {name}",
+  "svc.update": "update",
+  "svc.update_title": "A newer image is downloaded, apply it by hand",
+  "svc.update_apply": "Apply the update of {name}",
+  "svc.updating": "updating…",
 
   "containers.title": "Docker containers",
   "containers.count": "{up} / {total} running",
@@ -97,6 +102,7 @@
   "log.container": "container {name} started",
   "log.backup_ok": "backup OK",
   "log.backup_failed": "backup failed",
+  "log.images_updated": "images updated: {names}",
   "log.login": "{user} logged in from {from}",
   "log.login_local": "{user} logged in",
 
@@ -122,9 +128,11 @@
   "footer.demo": "Demo data. Nothing on this page comes from a real machine.",
 
   "confirm.restart": "Restart {name}?",
+  "confirm.update": "Apply the update of {name}? The container is recreated on the new image, the service goes down for a few seconds.",
   "confirm.reboot": "Reboot the server? Every service will be down for a few minutes.",
   "confirm.reboot_type": "To confirm, type REBOOT",
   "toast.restarted": "{name} restarted",
+  "toast.updated": "{name} updated",
   "toast.reboot": "The server is rebooting",
   "toast.failed": "Failed: {error}",
 
@@ -136,6 +144,7 @@
 
   "alert.title.backup": "Backup",
   "alert.title.updates": "Updates",
+  "alert.title.images": "Docker images",
   "alert.title.reboot": "Reboot",
   "alert.title.collector": "Collector",
   "alert.title.temp": "Temperature",
@@ -149,6 +158,8 @@
   "alert.backup_failed": "last run failed: {detail}",
   "alert.backup_old": "last success {since}",
   "alert.backup_never": "no successful run yet",
+  "alert.images_missing": "no status file found",
+  "alert.images_failed": "last run failed: {detail}",
   "alert.cert_expiring": "expires in {days} days",
   "alert.updates_security": "{count} security updates waiting",
   "alert.reboot_required": "needed to finish applying updates",

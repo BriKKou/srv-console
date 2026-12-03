@@ -31,13 +31,14 @@ if ($config->get('demo')) {
 
 $status = Util::readJson(rtrim((string) $config->get('data_dir'), '/') . '/status.json');
 $known = array_column($status['docker']['containers'] ?? [], 'name');
-$decision = Actions::resolve($config, $verb, $target, $known);
+$pending = $status['images']['available'] ?? [];
+$decision = Actions::resolve($config, $verb, $target, $known, is_array($pending) ? $pending : []);
 if (isset($decision['error'])) {
 	Http::json(403, ['ok' => false, 'error' => $decision['error']]);
 }
 
 // The root helper checks everything again against live data
-[$out, $err, $code] = Util::run(['sudo', '-n', dirname(__DIR__, 2) . '/bin/srv-console-action', $verb, $target], 90);
+[$out, $err, $code] = Util::run(['sudo', '-n', dirname(__DIR__, 2) . '/bin/srv-console-action', $verb, $target], 300);
 if ($code !== 0) {
 	Http::json(500, ['ok' => false, 'error' => trim($err !== '' ? $err : $out)]);
 }

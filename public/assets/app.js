@@ -97,7 +97,7 @@
       });
       const body = await res.json();
       if (!body.ok) throw new Error(body.error || res.statusText);
-      toast(verb === 'reboot' ? t('toast.reboot') : t('toast.restarted', { name: target }));
+      toast(verb === 'reboot' ? t('toast.reboot') : t(verb === 'update' ? 'toast.updated' : 'toast.restarted', { name: target }));
     } catch (err) {
       toast(t('toast.failed', { error: err.message }));
     }
@@ -118,6 +118,26 @@
         setTimeout(refresh, 4000);
       },
     }, icon('rotate'), withText && t('containers.restart'));
+  }
+
+  // Waiting image update: a badge (table) or an icon button (services list), clickable when the
+  // container may be acted on; recreates it on the image already pulled
+  function updateBadge(target, label, compact) {
+    if (!target) return h('span', { class: compact ? 'sc-upd-dot' : '', title: t('svc.update_title') }, compact ? icon('download') : badge('info', t('svc.update'), false));
+    return h('button', {
+      type: 'button',
+      class: compact ? 'sc-btn sc-btn--sm sc-btn--icon sc-btn--ghost sc-btn--update info' : 'sc-badge info sc-badge--btn',
+      title: t('svc.update_apply', { name: label }),
+      'aria-label': t('svc.update_apply', { name: label }),
+      onclick: async (e) => {
+        if (!confirm(t('confirm.update', { name: label }))) return;
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        if (!compact) btn.textContent = t('svc.updating');
+        await action('update', target);
+        refresh();
+      },
+    }, icon('download'), !compact && t('svc.update'));
   }
 
   // Charts
@@ -251,7 +271,9 @@
     } else {
       const lvl = u.security ? 'warn' : u.reboot_required ? 'info' : 'ok';
       const text = u.security ? t('kpi.updates_security', { n: u.security }) : u.reboot_required ? t('kpi.updates_reboot') : t('kpi.updates_ok');
-      setKpi('kpi-updates', u.total == null ? '—' : String(u.total), lvl, text, u.reboot_required ? t('kpi.updates_reboot_sub') : t('kpi.updates_sub'));
+      const pending = data.images?.available?.length || 0;
+      const sub = [u.reboot_required ? t('kpi.updates_reboot_sub') : t('kpi.updates_sub'), pending && t('kpi.images_sub', { n: pending })];
+      setKpi('kpi-updates', u.total == null ? '—' : String(u.total), lvl, text, sub.filter(Boolean).join(' · '));
     }
   }
 
@@ -266,6 +288,7 @@
       h('code', { title: s.name }, s.name),
       h('span', { class: 'port' }, `:${s.port}`),
       h('span', { class: 'acts' },
+        s.update && updateBadge(s.target, s.name, true),
         s.url && h('a', { class: 'sc-btn sc-btn--sm sc-btn--icon sc-btn--ghost', href: s.url, target: '_blank', rel: 'noopener noreferrer', title: t('svc.open', { name: s.name }), 'aria-label': t('svc.open', { name: s.name }) }, icon('external')),
         s.target && restartButton(s.target, s.name, false)),
     )));
@@ -292,7 +315,7 @@
       return h('tr', {},
         h('td', {}, h('strong', { title: c.image }, c.name), h('small', {}, c.image)),
         h('td', { class: 'mono sc-col-wide' }, c.version || '—'),
-        h('td', {}, badge(st.lvl, st.text)),
+        h('td', {}, badge(st.lvl, st.text), c.update && ' ', c.update && updateBadge(c.restartable ? c.name : null, c.name)),
         h('td', { class: 'mono' }, c.state === 'running' && c.started_at ? fmtDuration(now() - c.started_at) : '—'),
         h('td', { class: 'num mono' }, c.cpu == null ? '—' : `${fmtNumber(c.cpu, 2)}%`),
         h('td', { class: 'num mono' }, fmtBytes(c.mem)),
@@ -364,6 +387,7 @@
 
   const ALERT_TITLES = {
     backup_missing: 'backup', backup_failed: 'backup', backup_old: 'backup', updates_security: 'updates',
+    images_missing: 'images', images_failed: 'images',
     reboot_required: 'reboot', collector_missing: 'collector', collector_stale: 'collector', temp_high: 'temp', api_down: 'api',
   };
 
@@ -397,6 +421,8 @@
     data.alerts.forEach((a) => push(data.time, LVL[a.level], `${alertTitle(a)} — ${alertText(a)}`));
     const b = data.backup;
     if (b && b.present && b.last_run) push(b.last_run, b.ok ? 'INFO' : 'ERROR', [b.ok ? t('log.backup_ok') : t('log.backup_failed'), b.detail].filter(Boolean).join(' · '));
+    const im = data.images;
+    if (im && im.present && im.ok && im.last_run && im.updated.length) push(im.last_run, 'INFO', t('log.images_updated', { names: im.updated.join(', ') }));
     (data.docker?.containers || []).forEach((c) => {
       if (c.state === 'running' && c.started_at && now() - c.started_at < 86400) push(c.started_at, 'INFO', t('log.container', { name: c.name }));
     });

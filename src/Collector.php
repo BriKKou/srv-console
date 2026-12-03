@@ -42,6 +42,7 @@ final class Collector {
 			'certs'    => fn () => $this->certs(),
 			'updates'  => fn () => $this->updates(),
 			'backup'   => fn () => $this->backup(),
+			'images'   => fn () => $this->images(),
 			'logins'   => fn () => $this->logins(),
 			'sessions' => fn () => $this->sessions(),
 		];
@@ -307,6 +308,70 @@ final class Collector {
 			'last_success' => self::timestamp((string) ($j['last_success'] ?? '')) ?? ($ok ? $lastRun : null),
 			'detail'       => isset($j['detail']) ? self::truncate((string) $j['detail'], 200) : null,
 		];
+	}
+
+	/**
+	 * Docker image status file written by your own update job (format in the README):
+	 * which containers have a newer image waiting, and which were updated last run.
+	 *
+	 * @return array<string, mixed>|null
+	 */
+	private function images(): ?array {
+		$file = $this->config->get('images.status_file');
+		if (!is_string($file) || $file === '') {
+			return null;
+		}
+		$j = Util::readJson($file);
+		if ($j === null) {
+			return ['present' => false];
+		}
+		$names = static function (mixed $list): array {
+			$out = [];
+			foreach (is_array($list) ? $list : [] as $name) {
+				if (is_string($name) && preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/', $name) === 1) {
+					$out[] = $name;
+				}
+			}
+			return array_slice(array_values(array_unique($out)), 0, 100);
+		};
+		return [
+			'present'   => true,
+			'ok'        => (bool) ($j['ok'] ?? false),
+			'last_run'  => self::timestamp((string) ($j['last_run'] ?? '')),
+			'available' => self::stillPending($names($j['available'] ?? [])),
+			'updated'   => $names($j['updated'] ?? []),
+			'detail'    => isset($j['detail']) ? self::truncate((string) $j['detail'], 200) : null,
+		];
+	}
+
+	/**
+	 * Drops the containers already running the image their tag points to
+	 * (updated by hand since the job ran), so the badge goes away at once.
+	 *
+	 * @param list<string> $containers
+	 * @return list<string>
+	 */
+	private static function stillPending(array $containers): array {
+		if ($containers === []) {
+			return [];
+		}
+		[$out, , $code] = Util::run(['docker', 'inspect', '-f', '{{.Name}} {{.Image}} {{.Config.Image}}', ...$containers], 15);
+		if ($code !== 0 && trim($out) === '') {
+			return $containers;
+		}
+		$pending = [];
+		foreach (explode("\n", trim($out)) as $line) {
+			$parts = explode(' ', trim($line));
+			if (count($parts) !== 3) {
+				continue;
+			}
+			[$name, $running, $image] = $parts;
+			[$tagged, , $ok] = Util::run(['docker', 'image', 'inspect', '-f', '{{.Id}}', $image], 15);
+			if ($ok !== 0 || trim($tagged) !== $running) {
+				$pending[] = ltrim($name, '/');
+			}
+		}
+		return $pending;
 	}
 
 	/**

@@ -47,6 +47,7 @@
   "kpi.updates_reboot": "Redémarrage requis",
   "kpi.updates_sub": "Paquets système (apt)",
   "kpi.updates_reboot_sub": "Un redémarrage finira d'appliquer les mises à jour",
+  "kpi.images_sub": "images Docker à appliquer : {n}",
 
   "chart.title": "Charge sur 24 h",
   "chart.cpu": "CPU",
@@ -60,6 +61,10 @@
   "svc.offline": "hors ligne",
   "svc.open": "Ouvrir {name}",
   "svc.restart": "Redémarrer {name}",
+  "svc.update": "MAJ dispo",
+  "svc.update_title": "Une image plus récente est téléchargée, à appliquer à la main",
+  "svc.update_apply": "Appliquer la mise à jour de {name}",
+  "svc.updating": "mise à jour…",
 
   "containers.title": "Conteneurs Docker",
   "containers.count": "{up} / {total} actifs",
@@ -97,6 +102,7 @@
   "log.container": "conteneur {name} démarré",
   "log.backup_ok": "backup OK",
   "log.backup_failed": "backup en échec",
+  "log.images_updated": "images mises à jour : {names}",
   "log.login": "connexion de {user} depuis {from}",
   "log.login_local": "connexion de {user}",
 
@@ -122,9 +128,11 @@
   "footer.demo": "Données de démo. Rien sur cette page ne vient d'une vraie machine.",
 
   "confirm.restart": "Redémarrer {name} ?",
+  "confirm.update": "Appliquer la mise à jour de {name} ? Le conteneur est recréé sur la nouvelle image, le service est coupé quelques secondes.",
   "confirm.reboot": "Redémarrer le serveur ? Tous les services seront coupés quelques minutes.",
   "confirm.reboot_type": "Pour confirmer, tape REBOOT",
   "toast.restarted": "{name} redémarré",
+  "toast.updated": "{name} mis à jour",
   "toast.reboot": "Le serveur redémarre",
   "toast.failed": "Échec : {error}",
 
@@ -136,6 +144,7 @@
 
   "alert.title.backup": "Backup",
   "alert.title.updates": "Mises à jour",
+  "alert.title.images": "Images Docker",
   "alert.title.reboot": "Redémarrage",
   "alert.title.collector": "Collecteur",
   "alert.title.temp": "Température",
@@ -149,6 +158,8 @@
   "alert.backup_failed": "dernier passage en échec : {detail}",
   "alert.backup_old": "dernier succès {since}",
   "alert.backup_never": "aucun passage réussi pour l'instant",
+  "alert.images_missing": "aucun fichier de statut trouvé",
+  "alert.images_failed": "dernier passage en échec : {detail}",
   "alert.cert_expiring": "expire dans {days} jours",
   "alert.updates_security": "{count} mises à jour de sécurité en attente",
   "alert.reboot_required": "nécessaire pour finir d'appliquer des mises à jour",

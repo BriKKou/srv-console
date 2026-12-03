@@ -67,6 +67,12 @@ return [
 		'max_age_hours' => 48,
 	],
 
+	// Status of your own Docker image update job. See "Docker image updates" in the README.
+	// Leave null and the "update" badges and their alerts disappear.
+	'images' => [
+		'status_file' => null,   // e.g. '/var/lib/docker-update/status.json'
+	],
+
 	// Let's Encrypt certificates, read straight from the certbot folder.
 	'certificates' => [
 		'path'      => '/etc/letsencrypt/live',

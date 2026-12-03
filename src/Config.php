@@ -39,6 +39,9 @@ final class Config {
 			'status_file'   => null,
 			'max_age_hours' => 48,
 		],
+		'images' => [
+			'status_file' => null,
+		],
 		'certificates' => [
 			'path'      => '/etc/letsencrypt/live',
 			'warn_days' => 14,

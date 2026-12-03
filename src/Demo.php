@@ -46,6 +46,7 @@ final class Demo {
 			'actions' => ['enabled' => true, 'containers' => 'all', 'units' => ['nginx', 'ssh'], 'reboot' => true],
 			'disks'   => ['labels' => ['/' => 'System', '/srv/data' => 'Data', '/mnt/media' => 'Media', '/mnt/backup' => 'Backup disk']],
 			'backup'  => ['status_file' => 'demo', 'max_age_hours' => 48],
+			'images'  => ['status_file' => 'demo'],
 		]);
 	}
 
@@ -117,6 +118,7 @@ final class Demo {
 			],
 			'updates'  => ['total' => 3, 'security' => 0, 'reboot_required' => true],
 			'backup'   => ['present' => true, 'ok' => true, 'last_run' => $now - 8 * 3600, 'last_success' => $now - 8 * 3600, 'detail' => 'nightly snapshot · repository 38.2 GB'],
+			'images'   => ['present' => true, 'ok' => true, 'last_run' => $now - 7 * 3600, 'available' => ['automation', 'files-db'], 'updated' => ['media', 'proxy'], 'detail' => null],
 			'logins'   => [
 				['user' => 'admin', 'from' => '192.0.2.24', 'at' => $now - 3 * 3600],
 				['user' => 'admin', 'from' => '192.0.2.24', 'at' => $now - 27 * 3600],

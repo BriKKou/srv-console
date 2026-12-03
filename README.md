@@ -117,6 +117,7 @@ The config is a PHP file that returns an array. `config/config.example.php` docu
 | `disks.ignore` | Mount points to hide (`/boot/efi` and Docker's own mounts are already hidden) |
 | `smart.exclude` | Drives to leave alone |
 | `backup.status_file` | Path of the file your backup job writes |
+| `images.status_file` | Path of the file your Docker image update job writes |
 | `thresholds` | When disk and temperature alerts turn orange and red |
 
 A few options also read the environment, mostly for testing: `SRV_CONSOLE_CONFIG` (path of the config), `SRV_CONSOLE_DATA_DIR` and `SRV_CONSOLE_DEMO=1`. The root helper ignores them on purpose.
@@ -178,6 +179,24 @@ mv "$status.tmp" "$status"
 ```
 
 Write to a temporary name and rename, so the collector never reads half a file. On failure, write `"ok": false` and put the reason in `detail` (no quotes or line breaks in it unless you escape them): it shows up in the alert. The page also raises a warning when the file is missing, and another when the last success is older than `backup.max_age_hours`, 48 by default.
+
+### Docker image updates
+
+Same idea for images: the page doesn't pull anything, it reads a JSON file written by your own update job.
+
+```json
+{
+  "ok": true,
+  "last_run": "2026-10-31T04:00:05+00:00",
+  "available": ["wiki", "files-db"],
+  "updated": ["media"],
+  "detail": ""
+}
+```
+
+`available` lists the containers whose newer image is waiting for you to apply it: they get an "update" badge in the services list and the containers table, and the updates tile counts them. When actions are on and the container is in `actions.containers`, the badge is a button: after a confirmation, the root helper recreates that one Docker Compose service on the image already pulled (`docker compose up -d --no-deps`, project read from the container's labels), removes the old untagged image and refreshes the snapshot. The badge also goes away on its own when you update the container some other way. `updated` lists the containers your job updated on its last run, shown in the journal. Both hold container names. `ok` and `detail` work as for the backup: `"ok": false` raises an alert with `detail`, and a missing file raises a warning. Point `images.status_file` at the file.
+
+A common split: let the job update the containers that can break without consequence, and only pull the image for the others (Home Assistant, a database, your DNS), so you apply those yourself when you have time.
 
 ## Security
 

@@ -433,6 +433,46 @@ a {
   display: none;
 }
 
+/* Badge cliquable (appliquer une mise à jour d'image) */
+.sc-badge--btn {
+  flex-shrink: 0;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.sc-badge--btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--c, var(--fg-dim)) 24%, transparent);
+}
+
+.sc-badge--btn:disabled {
+  cursor: progress;
+  opacity: .7;
+}
+
+.sc-badge--btn .ic {
+  width: 1em;
+  height: 1em;
+  margin-right: 4px;
+  vertical-align: -.15em;
+}
+
+/* Mise à jour en attente dans la liste des services : icône colorée */
+.sc-btn--update,
+.sc-upd-dot {
+  color: var(--c);
+}
+
+.sc-btn--update {
+  background: color-mix(in srgb, var(--c) 14%, transparent);
+}
+
+.sc-upd-dot {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  --c: var(--info, var(--accent));
+}
+
 .sc-badge .dot {
   display: inline-block;
   margin-right: 6px;

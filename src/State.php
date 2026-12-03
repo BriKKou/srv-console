@@ -36,6 +36,7 @@ final class State {
 		$status ??= [];
 		$containers = $status['docker']['containers'] ?? [];
 		$caps = Actions::capabilities($config, $containers);
+		$pending = $status['images']['available'] ?? [];
 
 		$services = [];
 		foreach ($live['services'] as $svc) {
@@ -45,7 +46,8 @@ final class State {
 			} elseif ($svc['unit'] !== null && in_array($svc['unit'], $caps['units'], true)) {
 				$target = $svc['unit'];
 			}
-			$services[] = ['name' => $svc['name'], 'port' => $svc['port'], 'url' => $svc['url'], 'up' => $svc['up'], 'target' => $target];
+			$services[] = ['name' => $svc['name'], 'port' => $svc['port'], 'url' => $svc['url'], 'up' => $svc['up'], 'target' => $target,
+				'update' => $svc['container'] !== null && in_array($svc['container'], $pending, true)];
 		}
 
 		$labels = (array) $config->get('disks.labels', []);
@@ -58,7 +60,10 @@ final class State {
 		if (isset($status['docker']) && is_array($status['docker'])) {
 			$rows = [];
 			foreach ($containers as $c) {
-				$rows[] = $c + ['restartable' => in_array($c['name'], $caps['containers'], true)];
+				$rows[] = $c + [
+					'restartable' => in_array($c['name'], $caps['containers'], true),
+					'update'      => in_array($c['name'], $pending, true),
+				];
 			}
 			$docker = ['available' => (bool) $status['docker']['available'], 'containers' => $rows];
 		}
@@ -80,6 +85,7 @@ final class State {
 			'certs'        => $status['certs'] ?? null,
 			'updates'      => $status['updates'] ?? null,
 			'backup'       => $status['backup'] ?? null,
+			'images'       => $status['images'] ?? null,
 			'logins'       => $status['logins'] ?? null,
 			'collector'    => ['at' => $status['collected_at'] ?? null],
 			'capabilities' => ['actions' => $caps['actions'], 'reboot' => $caps['reboot']],

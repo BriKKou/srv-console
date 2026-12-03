@@ -35,26 +35,30 @@ final class Actions {
 	 * Decide whether a request is allowed.
 	 *
 	 * @param list<string> $knownContainers container names that exist right now
+	 * @param list<string> $pending         containers with a newer image waiting (images.status_file)
 	 * @return array{kind: string}|array{error: string}
 	 */
-	public static function resolve(Config $config, string $verb, string $target, array $knownContainers): array {
+	public static function resolve(Config $config, string $verb, string $target, array $knownContainers, array $pending = []): array {
 		if (!$config->get('actions.enabled', false)) {
 			return ['error' => 'actions are disabled'];
 		}
 		if ($verb === 'reboot') {
 			return $target === 'now' && $config->get('actions.reboot', false) ? ['kind' => 'reboot'] : ['error' => 'reboot is not allowed'];
 		}
-		if ($verb !== 'restart' || preg_match(self::NAME, $target) !== 1) {
+		if (!in_array($verb, ['restart', 'update'], true) || preg_match(self::NAME, $target) !== 1) {
 			return ['error' => 'invalid request'];
 		}
-		if (in_array($target, array_map('strval', (array) $config->get('actions.units', [])), true)) {
+		if ($verb === 'restart' && in_array($target, array_map('strval', (array) $config->get('actions.units', [])), true)) {
 			return ['kind' => 'unit'];
 		}
 		$policy = $config->get('actions.containers', 'all');
 		$listed = $policy === 'all' || in_array($target, (array) $policy, true);
-		if ($listed && in_array($target, $knownContainers, true)) {
-			return ['kind' => 'container'];
+		if (!$listed || !in_array($target, $knownContainers, true)) {
+			return ['error' => 'target is not allowed'];
 		}
-		return ['error' => 'target is not allowed'];
+		if ($verb === 'update') {
+			return in_array($target, $pending, true) ? ['kind' => 'update'] : ['error' => 'no update waiting for this container'];
+		}
+		return ['kind' => 'container'];
 	}
 }
