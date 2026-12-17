@@ -15,6 +15,8 @@ $t = static fn (string $key): string => $e($strings[$key] ?? $key);
 $boot = [
 	'lang'    => $lang,
 	'refresh' => max(5, (int) $config->get('refresh', 15)),
+	// Quick refresh of CPU, memory and network; 0 (or not faster than the full one) turns it off
+	'refresh_fast' => max(0, (int) $config->get('refresh_fast', 5)),
 	'switch'  => !in_array($config->get('language'), I18n::SUPPORTED, true),
 	'strings' => $strings,
 ];
@@ -60,6 +62,7 @@ header("Content-Security-Policy: default-src 'self'; img-src 'self' data:; scrip
 		<symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10M18.4 6.6a9 9 0 1 1-12.8 0"/></symbol>
 		<symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
 		<symbol id="i-rotate" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5"/></symbol>
+		<symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
 	</defs>
 </svg>
 
@@ -137,6 +140,7 @@ header("Content-Security-Policy: default-src 'self'; img-src 'self' data:; scrip
 				<div class="sc-kpi__label"><svg class="ic"><use href="#i-download"/></svg><?= $t('kpi.updates') ?></div>
 				<div class="sc-kpi__row"><span class="sc-kpi__value">—</span><span class="sc-badge"></span></div>
 				<p class="sc-kpi__sub"></p>
+				<div class="sc-kpi__acts" id="kpi-updates-acts"></div>
 			</article>
 		</section>
 
@@ -213,6 +217,25 @@ header("Content-Security-Policy: default-src 'self'; img-src 'self' data:; scrip
 </div>
 
 <div class="sc-toast" id="toast" role="status"></div>
+
+<dialog class="sc-modal" id="modal" aria-labelledby="modal-title">
+	<div class="sc-modal__box">
+		<div class="sc-modal__head">
+			<h2 id="modal-title"></h2>
+			<button class="sc-btn sc-btn--sm sc-btn--icon sc-btn--ghost" id="modal-close" type="button" title="<?= $t('modal.close') ?>" aria-label="<?= $t('modal.close') ?>"><svg class="ic"><use href="#i-x"/></svg></button>
+		</div>
+		<div class="sc-modal__body" id="modal-body" aria-live="polite"></div>
+		<div class="sc-modal__foot" id="modal-foot"></div>
+	</div>
+</dialog>
+
+<dialog class="sc-modal sc-modal--confirm" id="confirm" aria-labelledby="confirm-title">
+	<div class="sc-modal__box">
+		<div class="sc-modal__head"><h2 id="confirm-title"></h2></div>
+		<div class="sc-modal__body" id="confirm-body"></div>
+		<div class="sc-modal__foot" id="confirm-foot"></div>
+	</div>
+</dialog>
 
 </body>
 </html>

@@ -47,6 +47,7 @@
   const level = (value, warn, err) => (value >= err ? 'err' : value >= warn ? 'warn' : 'ok');
   const show = (el, visible) => { el.hidden = !visible; };
   const now = () => Date.now() / 1000;
+  const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
   // Formatting
   function fmtNumber(value, digits) {
@@ -88,34 +89,459 @@
     toast.timer = setTimeout(() => el.classList.remove('show'), 3500);
   }
 
+  // Sends an action and returns the answer; throws with the server's reason on refusal
+  async function callAction(verb, target) {
+    const res = await fetch('api/action.php', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Console-Action': '1' },
+      body: JSON.stringify({ verb, target }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!body.ok) throw new Error(body.error || res.statusText);
+    return body;
+  }
+
+  // Same, reporting a refusal in a toast; true when the server accepted
   async function action(verb, target) {
     try {
-      const res = await fetch('api/action.php', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Console-Action': '1' },
-        body: JSON.stringify({ verb, target }),
-      });
-      const body = await res.json();
-      if (!body.ok) throw new Error(body.error || res.statusText);
-      toast(verb === 'reboot' ? t('toast.reboot') : t(verb === 'update' ? 'toast.updated' : 'toast.restarted', { name: target }));
+      await callAction(verb, target);
+      return true;
+    } catch (err) {
+      toast(t('toast.failed', { error: err.message }));
+      return false;
+    }
+  }
+
+  // Modal window, shared by every dialog: one native <dialog> (focus trap, Esc) filled on demand
+  const modal = {
+    el: $('modal'),
+    onClose: null,
+    open(title, onClose) {
+      $('modal-title').textContent = title;
+      $('modal-body').replaceChildren();
+      $('modal-foot').replaceChildren();
+      this.onClose = onClose || null;
+      if (!this.el.open) this.el.showModal();
+    },
+    // Falsy entries are skipped, so callers can write `condition && node`
+    body(...nodes) {
+      $('modal-body').replaceChildren(...nodes.flat().filter(Boolean));
+    },
+    foot(...nodes) {
+      $('modal-foot').replaceChildren(...nodes.flat().filter(Boolean));
+    },
+    close() {
+      this.el.close();
+    },
+  };
+  modal.el.addEventListener('close', () => {
+    const done = modal.onClose;
+    modal.onClose = null;
+    if (done) done();
+  });
+  // The box fills the dialog, so a click on the dialog itself is a click on the backdrop
+  modal.el.addEventListener('click', (e) => { if (e.target === modal.el) modal.close(); });
+  $('modal-close').addEventListener('click', () => modal.close());
+  const closeButton = () => h('button', { type: 'button', class: 'sc-btn sc-btn--sm', onclick: () => modal.close() }, t('modal.close'));
+
+  // Confirmation in its own small dialog, stacked above an open modal if there is one.
+  // typed: a word to type before the button unlocks (the reboot). Resolves true or false.
+  modal.confirm = ({ title, text, ok, danger = false, typed = null }) => new Promise((resolve) => {
+    const el = $('confirm');
+    let answer = false;
+    const close = (value) => {
+      answer = value;
+      el.close();
+    };
+    const input = typed && h('input', { class: 'sc-input mono', type: 'text', autocomplete: 'off', spellcheck: 'false' });
+    const okButton = h('button', { type: 'button', class: `sc-btn sc-btn--sm ${danger ? 'sc-btn--danger' : 'sc-btn--primary'}`, disabled: Boolean(typed), onclick: () => close(true) }, ok);
+    const cancel = h('button', { type: 'button', class: 'sc-btn sc-btn--sm', onclick: () => close(false) }, t('confirm.cancel'));
+    if (input) {
+      input.addEventListener('input', () => { okButton.disabled = input.value.trim() !== typed; });
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !okButton.disabled) close(true); });
+    }
+    $('confirm-title').textContent = title;
+    $('confirm-body').replaceChildren(...[h('p', {}, text), input && h('label', { class: 'sc-confirm__type' }, t('confirm.type', { word: typed }), input)].filter(Boolean));
+    $('confirm-foot').replaceChildren(cancel, okButton);
+    el.onclick = (e) => { if (e.target === el) close(false); };
+    el.addEventListener('close', () => resolve(answer), { once: true });
+    el.showModal();
+    // Safe default: the risky choice is never the one Enter picks by accident
+    (input || (danger ? cancel : okButton)).focus();
+  });
+
+  // Rows waiting for the outcome of an action, "container:<name>" or "unit:<name>"
+  const pending = new Set();
+  const findContainer = (name) => (data.docker?.containers || []).find((c) => c.name === name);
+
+  function renderBusy() {
+    renderServices();
+    renderContainers();
+  }
+
+  // After an accepted action: refresh until the row shows the new state, then say how it went
+  async function follow(key, check, done, timeout = 60000) {
+    pending.add(key);
+    renderBusy();
+    const until = Date.now() + timeout;
+    let ok = false;
+    while (!ok && Date.now() < until) {
+      await refresh();
+      ok = check();
+      if (!ok) await sleep(3000);
+    }
+    pending.delete(key);
+    renderBusy();
+    toast(ok ? done : t('toast.waiting'));
+  }
+
+  // Runs an action on a row: busy marker at once, then follow() until check() holds
+  async function rowAction(verb, target, key, check, done) {
+    pending.add(key);
+    renderBusy();
+    const accepted = await action(verb, target);
+    if (accepted && data.demo) {
+      toast(t('toast.demo'));
+    } else if (accepted) {
+      await follow(key, check, done);
+      return;
+    }
+    pending.delete(key);
+    renderBusy();
+  }
+
+  // SMART dialog: report on open, short self-test on request, polled until it ends
+  const SMART_POLL = 15000;
+
+  function smartButton(drive, label, several) {
+    const name = several ? `${label} (${drive})` : label;
+    return h('button', {
+      type: 'button',
+      class: 'sc-btn sc-btn--ghost sc-disk__smart',
+      title: t('smart.open', { name }),
+      'aria-label': t('smart.open', { name }),
+      onclick: () => openSmart(drive, label),
+    }, several ? `${t('smart.button')} ${drive}` : t('smart.button'));
+  }
+
+  function openSmart(drive, label) {
+    let timer = null;
+    let closed = false;
+    let wasRunning = false;
+    modal.open(t('smart.title', { name: label, drive }), () => {
+      closed = true;
+      clearTimeout(timer);
+    });
+    modal.body(h('p', { class: 'sc-modal__note' }, t('smart.loading')));
+    modal.foot(closeButton());
+    const load = async (verb) => {
+      clearTimeout(timer);
+      try {
+        const { data: report } = await callAction(verb, drive);
+        if (closed) return;
+        const running = Boolean(report.test && report.test.running);
+        if (wasRunning && !running) toast(t('smart.test_done', { drive }));
+        wasRunning = running;
+        renderSmart(report, () => load('smart-test'));
+        if (running) timer = setTimeout(() => load('smart'), SMART_POLL);
+      } catch (err) {
+        if (closed) return;
+        modal.body(h('p', { class: 'sc-modal__note err' }, t('toast.failed', { error: err.message })));
+        modal.foot(closeButton());
+      }
+    };
+    load('smart');
+  }
+
+  function smartCounter(c) {
+    const value = c.key === 'wear' || c.key === 'spare' ? `${c.value}%` : fmtNumber(c.value, 0);
+    return [t(`smart.c.${c.key}`), h('span', { class: c.bad ? 'warn' : '' }, value)];
+  }
+
+  function renderSmart(r, startTest) {
+    const nodes = [];
+    if (r.excluded) nodes.push(h('p', { class: 'sc-modal__note' }, t('smart.excluded')));
+    const rows = [
+      [t('smart.model'), r.model],
+      [t('smart.serial'), r.serial],
+      [t('smart.firmware'), r.firmware],
+      [t('smart.capacity'), r.capacity != null ? fmtBytes(r.capacity) : null],
+      [t('smart.link'), [r.protocol, r.type].filter(Boolean).join(' · ') || null],
+    ];
+    if (!r.available) {
+      nodes.unshift(h('p', { class: 'sc-modal__note warn' }, t('smart.unavailable')));
+      nodes.push(h('dl', { class: 'sc-kv' }, rows.filter(([, v]) => v != null).flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])));
+      if (r.messages.length) nodes.push(h('pre', { class: 'sc-modal__raw mono' }, r.messages.join('\n')));
+      modal.body(...nodes);
+      modal.foot(closeButton());
+      return;
+    }
+
+    const health = r.passed === false ? badge('err', t('smart.failed')) : r.passed ? badge('ok', t('smart.ok')) : badge('', t('smart.unknown'));
+    rows.unshift([t('smart.health'), health]);
+    rows.push(
+      [t('smart.temp'), r.temp != null ? `${r.temp} °C` : null],
+      [t('smart.hours'), r.hours != null ? t('smart.hours_value', { h: fmtNumber(r.hours, 0), y: fmtNumber(r.hours / 8760, 1) }) : null],
+      [t('smart.cycles'), r.cycles != null ? fmtNumber(r.cycles, 0) : null],
+      ...r.counters.map(smartCounter),
+    );
+    nodes.push(h('dl', { class: 'sc-kv' }, rows.filter(([, v]) => v != null).flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])));
+
+    const test = r.test;
+    const section = [h('h3', {}, t('smart.test'))];
+    if (!test.supported) {
+      section.push(h('p', {}, t('smart.test_unsupported')));
+    } else {
+      if (test.running) {
+        const bar = h('i', {});
+        bar.style.width = `${test.remaining == null ? 10 : 100 - test.remaining}%`;
+        section.push(
+          h('p', {}, test.remaining == null ? t('smart.test_running_nopct') : t('smart.test_running', { n: test.remaining })),
+          h('div', { class: 'sc-meter' }, bar),
+        );
+      }
+      const last = test.last;
+      section.push(last
+        ? h('p', {}, badge(last.passed === false ? 'err' : last.passed ? 'ok' : '', last.result || '—'), ' ',
+          t('smart.test_last', { kind: last.kind || '—', h: last.hours != null ? fmtNumber(last.hours, 0) : '—' }))
+        : h('p', {}, t('smart.test_none')));
+    }
+    nodes.push(h('section', { class: 'sc-modal__section' }, section));
+
+    if (r.attributes.length) {
+      const head = ['id', 'name', 'value', 'worst', 'thresh', 'raw'].map((k) => h('th', { class: k === 'name' ? '' : 'num' }, t(`smart.attr.${k}`)));
+      nodes.push(h('details', { class: 'sc-modal__section' },
+        h('summary', {}, t('smart.attributes', { n: r.attributes.length })),
+        h('div', { class: 'sc-attrs-wrap' }, h('table', { class: 'sc-attrs mono' },
+          h('thead', {}, h('tr', {}, head)),
+          h('tbody', {}, r.attributes.map((a) => h('tr', { class: a.failed ? 'err' : '' },
+            h('td', { class: 'num' }, a.id), h('td', {}, a.name), h('td', { class: 'num' }, a.value ?? '—'),
+            h('td', { class: 'num' }, a.worst ?? '—'), h('td', { class: 'num' }, a.thresh ?? '—'), h('td', { class: 'num' }, a.raw))))))));
+    }
+    modal.body(...nodes);
+
+    const foot = [];
+    if (test.supported) {
+      foot.push(h('button', {
+        type: 'button',
+        class: 'sc-btn sc-btn--sm sc-btn--primary',
+        disabled: test.running,
+        onclick: (e) => {
+          e.currentTarget.disabled = true;
+          startTest();
+        },
+      }, test.running ? t('smart.test_wait') : test.minutes ? t('smart.test_start_min', { n: test.minutes }) : t('smart.test_start')));
+    }
+    foot.push(closeButton());
+    modal.foot(...foot);
+  }
+
+  // System updates dialog: the plan, the background job followed live, its result and the way back
+  const APT_POLL = 3000;
+  const APT_PHASES = { upgrade: ['prepare', 'snapshot', 'install', 'checks'], rollback: ['install', 'checks'] };
+  const note = (lvl, text) => h('p', { class: `sc-modal__note ${lvl}` }, text);
+
+  async function fetchApt() {
+    const res = await fetch('api/apt.php', { cache: 'no-store', credentials: 'same-origin' });
+    if (!res.ok) throw new Error(res.statusText);
+    return res.json();
+  }
+
+  function openApt() {
+    const session = { closed: false, timer: null, lastJob: null, waitFor: null, waited: 0 };
+    modal.open(t('apt.title'), () => {
+      session.closed = true;
+      clearTimeout(session.timer);
+    });
+    modal.body(note('', t('apt.loading')));
+    modal.foot(closeButton());
+    aptHome(session);
+  }
+
+  async function aptHome(session) {
+    try {
+      const status = await fetchApt();
+      if (session.closed) return;
+      session.lastJob = status.job?.id || null;
+      if (status.running) {
+        followApt(session);
+        return;
+      }
+      modal.body(note('', t('apt.searching')));
+      const { data: plan } = await callAction('apt-preview', 'now');
+      if (!session.closed) renderAptHome(session, status, plan);
+    } catch (err) {
+      if (session.closed) return;
+      modal.body(note('err', t('toast.failed', { error: err.message })));
+      modal.foot(closeButton());
+    }
+  }
+
+  function renderAptHome(session, status, plan) {
+    const pkgs = plan.packages || [];
+    const nodes = [];
+    if (plan.error) nodes.push(note('warn', t('apt.list_error', { error: plan.error })));
+    if (!pkgs.length) {
+      nodes.push(h('p', {}, t('apt.none')));
+    } else {
+      const notes = [t('apt.note_snapshot')];
+      if (pkgs.some((p) => p.kernel)) notes.push(t('apt.note_kernel'));
+      if (plan.docker) notes.push(t('apt.note_docker'));
+      if (plan.web) notes.push(t('apt.note_web'));
+      nodes.push(h('ul', { class: 'sc-modal__notes' }, notes.map((n) => h('li', {}, n))));
+      nodes.push(h('div', { class: 'sc-attrs-wrap' }, h('table', { class: 'sc-attrs' },
+        h('thead', {}, h('tr', {}, h('th', {}, t('apt.col_package')), h('th', {}, t('apt.col_from')), h('th', {}, t('apt.col_to')), h('th', {}))),
+        h('tbody', {}, pkgs.map((p) => h('tr', {},
+          h('td', { class: 'mono' }, p.name), h('td', { class: 'mono' }, p.from), h('td', { class: 'mono' }, p.to),
+          h('td', {}, p.security && badge('warn', t('apt.security'), false), p.kernel && badge('info', t('apt.kernel'), false))))))));
+    }
+    if (plan.kept_back?.length) nodes.push(h('p', { class: 'sc-caption' }, t('apt.kept_back', { names: plan.kept_back.join(', ') })));
+    nodes.push(...aptHistory(session, status));
+    modal.body(...nodes);
+    modal.foot(pkgs.length > 0 && h('button', { type: 'button', class: 'sc-btn sc-btn--sm sc-btn--primary', onclick: (e) => {
+      e.currentTarget.disabled = true;
+      startApt(session, 'apt-upgrade', 'now');
+    } }, t('apt.start', { n: pkgs.length })), closeButton());
+  }
+
+  // Last run, rollback snapshot and held packages, under the plan
+  function aptHistory(session, status) {
+    const out = [];
+    const job = status.job;
+    if (job && job.finished) {
+      out.push(h('section', { class: 'sc-modal__section' }, h('h3', {}, t('apt.last')), aptResultLine(job), aptProblems(job)));
+    }
+    const snap = status.snapshots?.[0];
+    if (snap) {
+      out.push(h('section', { class: 'sc-modal__section' }, h('h3', {}, t('apt.rollback_title')),
+        h('p', {}, t('apt.snapshot', { date: dateTime(snap.created), n: snap.count })),
+        h('div', {}, h('button', { type: 'button', class: 'sc-btn sc-btn--sm sc-btn--danger', onclick: () => rollbackApt(session, snap) }, t('apt.rollback_btn')))));
+    }
+    const held = status.held;
+    if (held?.packages?.length) {
+      out.push(h('section', { class: 'sc-modal__section' }, h('h3', {}, t('apt.held_title')),
+        h('p', {}, t('apt.held', { n: held.packages.length, date: held.since ? dateTime(held.since) : '—', names: held.packages.join(', ') })),
+        h('div', {}, h('button', { type: 'button', class: 'sc-btn sc-btn--sm', onclick: () => releaseApt(session) }, t('apt.release_btn')))));
+    }
+    return out;
+  }
+
+  function aptResultText(job) {
+    if (job.error) return t('apt.result_error', { error: job.error });
+    return t(`apt.result_${job.mode === 'rollback' ? 'rollback' : 'upgrade'}_${job.ok ? 'ok' : 'problems'}`, { n: (job.packages || []).length, p: (job.problems || []).length });
+  }
+
+  function aptResultLine(job) {
+    return h('p', {}, badge(job.ok ? 'ok' : 'warn', dateTime(job.finished), false), ' ', aptResultText(job));
+  }
+
+  function aptProblems(job) {
+    const list = job.problems || [];
+    return list.length > 0 && h('ul', { class: 'sc-modal__notes' }, list.map((p) => h('li', {}, t('apt.problem', { kind: t(`apt.kind.${p.kind}`), name: p.name }))));
+  }
+
+  async function startApt(session, verb, target) {
+    try {
+      await callAction(verb, target);
+      if (data.demo) {
+        toast(t('toast.demo'));
+        return;
+      }
+      // Until the new job writes its first state, the file still holds the previous one
+      session.waitFor = session.lastJob;
+      session.waited = 0;
+      followApt(session);
+      refresh();
     } catch (err) {
       toast(t('toast.failed', { error: err.message }));
     }
   }
 
-  function restartButton(target, label, withText) {
+  async function followApt(session) {
+    try {
+      const status = await fetchApt();
+      if (session.closed) return;
+      const job = status.job;
+      const stale = !status.running && job && job.id === session.waitFor && session.waited++ < 10;
+      if (!stale && !status.running && job && job.finished) {
+        session.lastJob = job.id;
+        renderAptDone(session, status);
+        refresh();
+        return;
+      }
+      renderAptProgress(stale ? null : status);
+    } catch (err) {
+      // The job may be restarting the web server: keep the last view and try again
+      if (session.closed) return;
+      const lost = $('apt-lost');
+      if (lost) lost.hidden = false;
+    }
+    session.timer = setTimeout(() => followApt(session), APT_POLL);
+  }
+
+  function renderAptProgress(status) {
+    const job = status?.job || { mode: 'upgrade', phase: 'prepare' };
+    const phases = APT_PHASES[job.mode] || APT_PHASES.upgrade;
+    const current = phases.indexOf(job.phase);
+    const label = (p) => t(`apt.phase.${job.mode === 'rollback' && p === 'install' ? 'reinstall' : p}`);
+    const log = h('pre', { class: 'sc-modal__raw sc-modal__log mono' }, (status?.log || []).join('\n'));
+    modal.body(
+      h('p', {}, t('apt.running_note')),
+      h('ol', { class: 'sc-steps' }, phases.map((p, i) => h('li', { class: i < current ? 'done' : i === current ? 'now' : '' },
+        i === current ? h('span', { class: 'spin' }, icon('rotate')) : h('i', { class: 'dot' }), label(p)))),
+      h('p', { id: 'apt-lost', class: 'sc-modal__note warn', hidden: true }, t('apt.lost')),
+      log,
+    );
+    log.scrollTop = log.scrollHeight;
+    modal.foot(closeButton());
+  }
+
+  function renderAptDone(session, status) {
+    const job = status.job;
+    const nodes = [note(job.error ? 'err' : job.ok ? 'ok' : 'warn', aptResultText(job)), aptProblems(job)];
+    if (!job.ok && !job.error) nodes.push(h('p', {}, t('apt.problems_hint')));
+    if (job.reboot_required) nodes.push(note('info', t('apt.reboot')));
+    if (job.skipped?.length) nodes.push(h('p', { class: 'sc-caption' }, t('apt.skipped', { names: job.skipped.join(', ') })));
+    nodes.push(h('details', { class: 'sc-modal__section' }, h('summary', {}, t('apt.log')),
+      h('pre', { class: 'sc-modal__raw sc-modal__log mono' }, (status.log || []).join('\n'))));
+    modal.body(...nodes);
+    const snap = status.snapshots?.[0];
+    const canUndo = job.mode === 'upgrade' && snap && snap.id === job.snapshot;
+    modal.foot(canUndo && h('button', { type: 'button', class: 'sc-btn sc-btn--sm sc-btn--danger', onclick: () => rollbackApt(session, snap) }, t('apt.rollback_btn')), closeButton());
+    toast(aptResultText(job));
+  }
+
+  async function rollbackApt(session, snap) {
+    const ok = await modal.confirm({ title: t('apt.rollback_title'), text: t('apt.rollback_confirm', { n: snap.count, date: dateTime(snap.created) }), ok: t('apt.rollback_btn'), danger: true });
+    if (ok) startApt(session, 'apt-rollback', snap.id);
+  }
+
+  async function releaseApt(session) {
+    const ok = await modal.confirm({ title: t('apt.held_title'), text: t('apt.release_confirm'), ok: t('apt.release_btn') });
+    if (!ok || !(await action('apt-release', 'now'))) return;
+    toast(t('apt.released'));
+    refresh();
+    aptHome(session);
+  }
+
+  // kind: "container" (followed until it has restarted) or "unit" (systemd, refreshed once)
+  function restartButton(target, kind, label, withText) {
+    const key = `${kind}:${target}`;
+    const busy = pending.has(key);
     return h('button', {
       type: 'button',
-      class: `sc-btn sc-btn--sm${withText ? '' : ' sc-btn--icon sc-btn--ghost'}`,
+      class: `sc-btn sc-btn--sm${withText ? '' : ' sc-btn--icon sc-btn--ghost'}${busy ? ' spin' : ''}`,
+      disabled: busy,
       title: t('svc.restart', { name: label }),
       'aria-label': t('svc.restart', { name: label }),
-      onclick: async (e) => {
-        if (!confirm(t('confirm.restart', { name: label }))) return;
-        const btn = e.currentTarget;
-        btn.disabled = true;
-        btn.classList.add('spin');
-        await action('restart', target);
-        setTimeout(refresh, 4000);
+      onclick: async () => {
+        const ok = await modal.confirm({ title: t('confirm.restart_title'), text: t('confirm.restart', { name: label }), ok: t('containers.restart') });
+        if (!ok) return;
+        const before = findContainer(target)?.started_at;
+        const check = kind === 'container'
+          ? () => { const c = findContainer(target); return Boolean(c) && c.state === 'running' && c.started_at !== before; }
+          : () => true;
+        rowAction('restart', target, key, check, t('toast.restarted', { name: label }));
       },
     }, icon('rotate'), withText && t('containers.restart'));
   }
@@ -129,13 +555,11 @@
       class: compact ? 'sc-btn sc-btn--sm sc-btn--icon sc-btn--ghost sc-btn--update info' : 'sc-badge info sc-badge--btn',
       title: t('svc.update_apply', { name: label }),
       'aria-label': t('svc.update_apply', { name: label }),
-      onclick: async (e) => {
-        if (!confirm(t('confirm.update', { name: label }))) return;
-        const btn = e.currentTarget;
-        btn.disabled = true;
-        if (!compact) btn.textContent = t('svc.updating');
-        await action('update', target);
-        refresh();
+      onclick: async () => {
+        const ok = await modal.confirm({ title: t('confirm.update_title'), text: t('confirm.update', { name: label }), ok: t('svc.update_ok') });
+        if (!ok) return;
+        const check = () => { const c = findContainer(target); return Boolean(c) && !c.update && c.state === 'running'; };
+        rowAction('update', target, `container:${target}`, check, t('toast.updated', { name: label }));
       },
     }, icon('download'), !compact && t('svc.update'));
   }
@@ -271,10 +695,30 @@
     } else {
       const lvl = u.security ? 'warn' : u.reboot_required ? 'info' : 'ok';
       const text = u.security ? t('kpi.updates_security', { n: u.security }) : u.reboot_required ? t('kpi.updates_reboot') : t('kpi.updates_ok');
-      const pending = data.images?.available?.length || 0;
-      const sub = [u.reboot_required ? t('kpi.updates_reboot_sub') : t('kpi.updates_sub'), pending && t('kpi.images_sub', { n: pending })];
+      const images = data.images?.available?.length || 0;
+      const sub = [u.reboot_required ? t('kpi.updates_reboot_sub') : t('kpi.updates_sub'), images && t('kpi.images_sub', { n: images })];
       setKpi('kpi-updates', u.total == null ? '—' : String(u.total), lvl, text, sub.filter(Boolean).join(' · '));
     }
+    renderAptButton();
+  }
+
+  // Button of the updates tile: apply, follow a job, or reach the rollback and held packages
+  function renderAptButton() {
+    const box = $('kpi-updates-acts');
+    const ap = data.capabilities.apt ? data.apt : null;
+    const total = data.updates?.total || 0;
+    let kind = null;
+    if (ap && ap.running) kind = 'running';
+    else if (ap && total > 0) kind = 'update';
+    else if (ap && (ap.snapshot || ap.held)) kind = 'details';
+    // Rebuilt only when it changes: the tile is redrawn every few seconds
+    if (box.dataset.kind === String(kind)) return;
+    box.dataset.kind = String(kind);
+    box.replaceChildren(kind && h('button', {
+      type: 'button',
+      class: `sc-btn sc-btn--sm${kind === 'update' ? ' sc-btn--primary' : ''}${kind === 'running' ? ' spin' : ''}`,
+      onclick: () => openApt(),
+    }, icon(kind === 'running' ? 'rotate' : 'download'), t(`apt.btn_${kind}`)));
   }
 
   function renderServices() {
@@ -283,15 +727,18 @@
     $('split').classList.toggle('sc-split--single', list.length === 0);
     if (!list.length) return;
     $('services-count').textContent = t('services.count', { up: list.filter((s) => s.up).length, total: list.length });
-    $('services-list').replaceChildren(...list.map((s) => h('li', {},
-      badge(s.up ? 'ok' : 'err', s.up ? t('svc.online') : t('svc.offline')),
-      h('code', { title: s.name }, s.name),
-      h('span', { class: 'port' }, `:${s.port}`),
-      h('span', { class: 'acts' },
-        s.update && updateBadge(s.target, s.name, true),
-        s.url && h('a', { class: 'sc-btn sc-btn--sm sc-btn--icon sc-btn--ghost', href: s.url, target: '_blank', rel: 'noopener noreferrer', title: t('svc.open', { name: s.name }), 'aria-label': t('svc.open', { name: s.name }) }, icon('external')),
-        s.target && restartButton(s.target, s.name, false)),
-    )));
+    $('services-list').replaceChildren(...list.map((s) => {
+      const busy = Boolean(s.target) && pending.has(`${s.kind}:${s.target}`);
+      return h('li', {},
+        busy ? badge('info', t('state.working')) : badge(s.up ? 'ok' : 'err', s.up ? t('svc.online') : t('svc.offline')),
+        h('code', { title: s.name }, s.name),
+        h('span', { class: 'port' }, `:${s.port}`),
+        h('span', { class: 'acts' },
+          s.update && !busy && updateBadge(s.kind === 'container' ? s.target : null, s.name, true),
+          s.url && h('a', { class: 'sc-btn sc-btn--sm sc-btn--icon sc-btn--ghost', href: s.url, target: '_blank', rel: 'noopener noreferrer', title: t('svc.open', { name: s.name }), 'aria-label': t('svc.open', { name: s.name }) }, icon('external')),
+          s.target && restartButton(s.target, s.kind, s.name, false)),
+      );
+    }));
   }
 
   function containerState(c) {
@@ -311,16 +758,18 @@
     const list = docker.containers;
     $('containers-count').textContent = t('containers.count', { up: list.filter((c) => c.state === 'running').length, total: list.length });
     $('containers-body').replaceChildren(...list.map((c) => {
-      const st = containerState(c);
+      const busy = pending.has(`container:${c.name}`);
+      const st = busy ? { lvl: 'info', text: t('state.working') } : containerState(c);
+      const upd = c.update && !busy;
       return h('tr', {},
         h('td', {}, h('strong', { title: c.image }, c.name), h('small', {}, c.image)),
         h('td', { class: 'mono sc-col-wide' }, c.version || '—'),
-        h('td', {}, badge(st.lvl, st.text), c.update && ' ', c.update && updateBadge(c.restartable ? c.name : null, c.name)),
+        h('td', {}, badge(st.lvl, st.text), upd && ' ', upd && updateBadge(c.restartable ? c.name : null, c.name)),
         h('td', { class: 'mono' }, c.state === 'running' && c.started_at ? fmtDuration(now() - c.started_at) : '—'),
         h('td', { class: 'num mono' }, c.cpu == null ? '—' : `${fmtNumber(c.cpu, 2)}%`),
         h('td', { class: 'num mono' }, fmtBytes(c.mem)),
         h('td', { class: 'mono sc-col-scroll' }, c.version || '—'),
-        h('td', { class: 'num' }, c.restartable && restartButton(c.name, c.name, true)),
+        h('td', { class: 'num' }, c.restartable && restartButton(c.name, 'container', c.name, true)),
       );
     }));
     fitTables();
@@ -342,9 +791,11 @@
       // Width set through CSSOM: a style attribute would be blocked by the CSP
       const bar = h('i', { class: d.percent >= 95 ? 'err' : d.percent >= 85 ? 'warn' : '' });
       bar.style.width = `${d.percent}%`;
+      const label = d.label || d.mount;
+      const drives = data.capabilities.smart ? d.drives || [] : [];
       return h('div', { class: 'sc-disk' },
         h('div', { class: 'sc-disk__head' },
-          h('span', {}, d.label || d.mount),
+          h('span', { class: 'sc-disk__name' }, label, drives.map((drive) => smartButton(drive, label, drives.length > 1))),
           h('span', {}, `${d.percent}% · ${fmtBytes(d.used)} / ${fmtBytes(d.used + d.avail)}`)),
         h('div', { class: 'sc-meter' }, bar));
     }));
@@ -387,7 +838,7 @@
 
   const ALERT_TITLES = {
     backup_missing: 'backup', backup_failed: 'backup', backup_old: 'backup', updates_security: 'updates',
-    images_missing: 'images', images_failed: 'images',
+    images_missing: 'images', images_failed: 'images', apt_problems: 'apt', apt_held: 'apt',
     reboot_required: 'reboot', collector_missing: 'collector', collector_stale: 'collector', temp_high: 'temp', api_down: 'api',
   };
 
@@ -423,6 +874,10 @@
     if (b && b.present && b.last_run) push(b.last_run, b.ok ? 'INFO' : 'ERROR', [b.ok ? t('log.backup_ok') : t('log.backup_failed'), b.detail].filter(Boolean).join(' · '));
     const im = data.images;
     if (im && im.present && im.ok && im.last_run && im.updated.length) push(im.last_run, 'INFO', t('log.images_updated', { names: im.updated.join(', ') }));
+    const job = data.apt?.job;
+    if (job && job.finished) {
+      push(job.finished, job.ok ? 'INFO' : 'WARN', t(`log.apt_${job.mode === 'rollback' ? 'rollback' : 'upgrade'}_${job.ok ? 'ok' : 'problems'}`, { n: job.count, p: job.problems }));
+    }
     (data.docker?.containers || []).forEach((c) => {
       if (c.state === 'running' && c.started_at && now() - c.started_at < 86400) push(c.started_at, 'INFO', t('log.container', { name: c.name }));
     });
@@ -436,7 +891,7 @@
       h('time', {}, dateTime(l.ts)), h('b', {}, l.lvl), h('span', { title: l.text }, l.text))));
   }
 
-  function renderSystem() {
+  function renderSystemInfo() {
     const sys = data.system;
     const cpu = data.cpu;
     const rows = [
@@ -450,7 +905,10 @@
       [t('sys.time'), clock(data.time)],
     ];
     $('sys-kv').replaceChildren(...rows.filter(([, v]) => v != null).flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
+  }
 
+  // Certificates and logins: they only change when the collector writes a new snapshot
+  function renderLists() {
     const certs = data.certs || [];
     show($('certs-card'), certs.length > 0);
     $('certs').replaceChildren(...certs.map((c) => h('li', {},
@@ -468,12 +926,12 @@
     const at = data.collector.at;
     const parts = [];
     if (data.demo) parts.push(t('footer.demo'));
-    parts.push(at ? t('footer.collected', { ago: ago(at), s: boot.refresh }) : t('footer.missing'));
+    const fast = boot.refresh_fast > 0 && boot.refresh_fast < boot.refresh;
+    parts.push(at ? t(fast ? 'footer.collected_fast' : 'footer.collected', { ago: ago(at), s: boot.refresh, f: boot.refresh_fast }) : t('footer.missing'));
     $('footer').textContent = parts.join(' · ');
   }
 
-  function render() {
-    const steps = [renderHeader, renderKpis, renderServices, renderContainers, renderStorage, renderNetwork, renderSystem, renderChart, renderFooter, renderJournal];
+  function runSteps(steps) {
     for (const step of steps) {
       try {
         step();
@@ -481,11 +939,29 @@
         console.error(step.name, err);
       }
     }
+  }
+
+  // Panels fed by the collector snapshot are only redrawn when a new one arrives
+  let snapshotKey = null;
+
+  function render() {
+    const key = `${data.collector.at}|${data.capabilities.smart}`;
+    const slow = key !== snapshotKey ? [renderStorage, renderLists] : [];
+    snapshotKey = key;
+    runSteps([renderHeader, renderKpis, renderServices, renderContainers, ...slow, renderNetwork, renderSystemInfo, renderChart, renderFooter, renderJournal]);
     renderAlerts(data.alerts);
     updateNav();
   }
 
-  async function refresh() {
+  // Full refresh: everything, every boot.refresh seconds. Concurrent callers share the same request.
+  let inflight = null;
+
+  function refresh() {
+    if (!inflight) inflight = fetchState().finally(() => { inflight = null; });
+    return inflight;
+  }
+
+  async function fetchState() {
     const btn = $('refresh-btn');
     btn.classList.add('spin');
     try {
@@ -499,6 +975,46 @@
     } finally {
       btn.classList.remove('spin');
     }
+  }
+
+  // Quick refresh: CPU, memory, temperature and network only, from /proc, every boot.refresh_fast seconds
+  async function refreshFast() {
+    if (!data || inflight || document.hidden) return;
+    try {
+      const res = await fetch('api/state.php?scope=fast', { cache: 'no-store', credentials: 'same-origin' });
+      if (!res.ok) return;
+      const fast = await res.json();
+      fast.system = { ...data.system, ...fast.system };
+      Object.assign(data, fast);
+      runSteps([renderHeader, renderKpis, renderNetwork, renderSystemInfo]);
+    } catch (err) { /* the full refresh reports an outage */ }
+  }
+
+  // After a reboot: say what happens until the server answers again with a new boot time
+  async function watchReboot(bootBefore) {
+    let closed = false;
+    const line = h('span', {}, t('reboot.going_down'));
+    modal.open(t('reboot.title'), () => { closed = true; });
+    modal.body(h('p', { class: 'sc-modal__progress' }, h('span', { class: 'spin' }, icon('rotate')), line));
+    modal.foot(closeButton());
+    const until = Date.now() + 15 * 60000;
+    while (!closed && Date.now() < until) {
+      await sleep(5000);
+      try {
+        const res = await fetch('api/state.php?scope=fast', { cache: 'no-store', credentials: 'same-origin' });
+        if (!res.ok) throw new Error(res.statusText);
+        const fast = await res.json();
+        if (fast.system.boot_time > bootBefore + 30) {
+          modal.close();
+          toast(t('reboot.back'));
+          refresh();
+          return;
+        }
+      } catch (err) {
+        line.textContent = t('reboot.offline');
+      }
+    }
+    if (!closed) line.textContent = t('reboot.timeout');
   }
 
   async function loadHistory() {
@@ -551,17 +1067,23 @@
     links.forEach((a) => (a === active ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
   }
 
-  $('refresh-btn').addEventListener('click', refresh);
+  $('refresh-btn').addEventListener('click', () => refresh());
   $('reboot-btn').addEventListener('click', async () => {
-    if (!confirm(t('confirm.reboot'))) return;
-    if (prompt(t('confirm.reboot_type')) !== 'REBOOT') return;
-    await action('reboot', 'now');
+    const ok = await modal.confirm({ title: t('confirm.reboot_title'), text: t('confirm.reboot'), ok: t('header.reboot'), danger: true, typed: 'REBOOT' });
+    if (!ok) return;
+    const bootBefore = data.system.boot_time;
+    if (!(await action('reboot', 'now'))) return;
+    if (data.demo) toast(t('toast.demo'));
+    else watchReboot(bootBefore);
   });
   window.addEventListener('scroll', updateNav, { passive: true });
   window.addEventListener('resize', fitTables, { passive: true });
+  // Nothing is fetched while the tab is hidden; catch up as soon as it comes back
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 
   initSwitches();
   loadHistory().then(refresh);
-  setInterval(refresh, boot.refresh * 1000);
-  setInterval(loadHistory, HISTORY_EVERY * 1000);
+  setInterval(() => { if (!document.hidden) refresh(); }, boot.refresh * 1000);
+  if (boot.refresh_fast > 0 && boot.refresh_fast < boot.refresh) setInterval(refreshFast, boot.refresh_fast * 1000);
+  setInterval(() => { if (!document.hidden) loadHistory(); }, HISTORY_EVERY * 1000);
 })();

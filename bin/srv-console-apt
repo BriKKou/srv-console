@@ -1,0 +1,272 @@
+#!/usr/bin/env php
+<?php
+/**
+ * Background job behind the "update" button of the updates tile, run as root
+ * through systemd-run by srv-console-action, so it survives a restart of the
+ * web server it upgrades.
+ *
+ *   upgrade        apt upgrade (never removes nor adds a package), after repacking
+ *                  the installed versions with dpkg-repack so they can be put back
+ *   rollback <id>  reinstall the versions saved by an upgrade, then hold them
+ *   upgrade --dry-run   every step for real except the install, which is only
+ *                       simulated; the snapshot is thrown away (to test a setup)
+ *
+ * Progress goes to <data_dir>/apt.json and the command output to apt.log.
+ */
+declare(strict_types=1);
+
+require dirname(__DIR__) . '/src/bootstrap.php';
+
+use SrvConsole\Apt;
+use SrvConsole\Config;
+use SrvConsole\Util;
+
+if (PHP_SAPI !== 'cli' || (function_exists('posix_geteuid') && posix_geteuid() !== 0)) {
+	fwrite(STDERR, "run as root\n");
+	exit(1);
+}
+
+const KEEP_SNAPSHOTS = 3;
+const SETTLE_SECONDS = 45;
+const CHECK_ROUNDS = 4;
+
+$config = Config::load(Config::SYSTEM_PATH);
+$apt = new Apt($config);
+$mode = (string) ($argv[1] ?? '');
+$arg = (string) ($argv[2] ?? '');
+$dry = $mode === 'upgrade' && $arg === '--dry-run';
+if (!in_array($mode, ['upgrade', 'rollback'], true) || ($mode === 'rollback' && preg_match(Apt::SNAPSHOT_ID, $arg) !== 1) || ($mode === 'upgrade' && $arg !== '' && !$dry)) {
+	fwrite(STDERR, "usage: srv-console-apt upgrade [--dry-run] | rollback <snapshot>\n");
+	exit(1);
+}
+
+$lock = fopen('/run/srv-console-apt.lock', 'c');
+if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
+	fwrite(STDERR, "another package job is running\n");
+	exit(1);
+}
+
+putenv('LC_ALL=C');
+putenv('DEBIAN_FRONTEND=noninteractive');
+// needrestart: restart the services that use an updated library, without asking
+putenv('NEEDRESTART_MODE=a');
+openlog('srv-console-apt', LOG_PID, LOG_DAEMON);
+
+$job = [
+	'id' => date('Ymd-His'), 'mode' => $mode, 'phase' => 'prepare', 'started' => time(), 'finished' => null,
+	'ok' => null, 'error' => null, 'packages' => [], 'skipped' => [], 'problems' => [], 'snapshot' => null,
+	'reboot_required' => false,
+];
+// A dry run leaves the last real job on display once it is over
+$previousJob = $apt->job();
+file_put_contents($apt->logFile(), '');
+chmod($apt->logFile(), 0644);
+
+$save = static function () use (&$job, $apt): void {
+	Util::writeJson($apt->jobFile(), $job);
+};
+$log = static function (string $line) use ($apt): void {
+	file_put_contents($apt->logFile(), '[' . date('H:i:s') . '] ' . $line . "\n", FILE_APPEND);
+};
+// A command whose output goes straight to the log, so the dialog can follow it
+$run = static function (array $cmd, ?string $cwd = null) use ($apt, $log): int {
+	$log('$ ' . implode(' ', $cmd));
+	$proc = proc_open($cmd, [0 => ['file', '/dev/null', 'r'], 1 => ['file', $apt->logFile(), 'a'], 2 => ['file', $apt->logFile(), 'a']], $pipes, $cwd);
+	return is_resource($proc) ? proc_close($proc) : -1;
+};
+$fail = static function (string $message) use (&$job, $save, $log): never {
+	$log('ERROR: ' . $message);
+	syslog(LOG_ERR, $job['mode'] . ' failed: ' . $message);
+	$job['phase'] = 'done';
+	$job['ok'] = false;
+	$job['error'] = $message;
+	$job['finished'] = time();
+	$save();
+	exit(1);
+};
+$aptGet = ['apt-get', '-y', '-q', '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', '-o', 'DPkg::Lock::Timeout=600'];
+
+/**
+ * Compare with a reading taken before, a few times: services take a while to come back.
+ */
+$check = static function (array $before) use (&$job, $save, $log, $config): void {
+	$job['phase'] = 'checks';
+	$save();
+	$problems = [];
+	for ($round = 1; $round <= CHECK_ROUNDS; $round++) {
+		sleep(SETTLE_SECONDS);
+		$problems = Apt::problems($before, Apt::health($config));
+		$log(sprintf('checks %d/%d: %s', $round, CHECK_ROUNDS, $problems === [] ? 'everything is back' : count($problems) . ' problem(s)'));
+		if ($problems === []) {
+			break;
+		}
+	}
+	$job['problems'] = $problems;
+};
+
+$finish = static function () use (&$job, $save, $log): void {
+	$job['reboot_required'] = is_file('/var/run/reboot-required');
+	$job['phase'] = 'done';
+	$job['ok'] = $job['problems'] === [];
+	$job['finished'] = time();
+	$save();
+	$log($job['ok'] ? 'done' : 'done, with problems');
+	syslog(LOG_NOTICE, sprintf('%s %s: %d package(s), %d problem(s)', $job['mode'], $job['ok'] ? 'ok' : 'with problems', count($job['packages']), count($job['problems'])));
+};
+
+/**
+ * Refresh the collector snapshot, updates count included (normally kept for ten minutes).
+ */
+$refresh = static function () use ($apt): void {
+	$file = $apt->dir() . '/status.json';
+	$status = Util::readJson($file);
+	if (is_array($status)) {
+		unset($status['slow_at']['updates']);
+		Util::writeJson($file, $status);
+	}
+	Util::run([__DIR__ . '/srv-console-collect'], 120);
+};
+
+$save();
+syslog(LOG_NOTICE, $mode . ' started' . ($arg !== '' ? ' ' . $arg : ''));
+
+if ($mode === 'upgrade') {
+	if ($run(['apt-get', 'update', '-q']) !== 0) {
+		$log('apt-get update reported errors, going on with the lists we have');
+	}
+	[$out, $err, $code] = Util::run(['apt-get', '-s', 'upgrade'], 120);
+	if ($code !== 0) {
+		$fail('could not simulate the upgrade: ' . trim($err));
+	}
+	$plan = Apt::parse($out);
+	$job['packages'] = $plan['packages'];
+	if ($plan['packages'] === []) {
+		$log('nothing to upgrade');
+		$finish();
+		exit(0);
+	}
+
+	// Snapshot: repack the installed versions of what is about to change
+	$job['phase'] = 'snapshot';
+	$save();
+	$toSave = array_values(array_filter($plan['packages'], static fn (array $p): bool => !$p['kernel']));
+	$job['skipped'] = array_values(array_column(array_filter($plan['packages'], static fn (array $p): bool => $p['kernel']), 'name'));
+	if (!is_executable('/usr/bin/dpkg-repack')) {
+		$fail('dpkg-repack is not installed (apt install dpkg-repack): no way back, nothing was changed');
+	}
+	$snapDir = $apt->snapshotsDir() . '/' . $job['id'];
+	if (!is_dir($snapDir) && !mkdir($snapDir, 0700, true)) {
+		$fail('cannot create ' . $snapDir);
+	}
+	chmod($apt->snapshotsDir(), 0700);
+	$names = array_column($toSave, 'name');
+	if ($names !== []) {
+		[$sizes] = Util::run(['dpkg-query', '-W', '-f=${Installed-Size}\n', ...$names], 30);
+		$needKb = array_sum(array_map('intval', explode("\n", trim($sizes))));
+		$freeKb = (int) (disk_free_space($snapDir) / 1024);
+		if ($freeKb < $needKb + 512 * 1024) {
+			$fail(sprintf('not enough space to keep the current versions (%d MB needed, %d MB free)', intdiv($needKb, 1024), intdiv($freeKb, 1024)));
+		}
+		if ($run(['dpkg-repack', ...$names], $snapDir) !== 0) {
+			$log('dpkg-repack reported errors, checking what was saved');
+		}
+	}
+	$saved = [];
+	foreach (glob($snapDir . '/*.deb') ?: [] as $deb) {
+		[$fields] = Util::run(['dpkg-deb', '-f', $deb, 'Package', 'Version'], 15);
+		if (preg_match('/^Package: (\S+)\nVersion: (\S+)/m', $fields, $f) === 1) {
+			$saved[$f[1]] = ['version' => $f[2], 'deb' => basename($deb)];
+		}
+	}
+	$missing = [];
+	foreach ($toSave as $p) {
+		$name = explode(':', $p['name'])[0];
+		if (($saved[$name]['version'] ?? null) !== $p['from']) {
+			$missing[] = $p['name'];
+		}
+	}
+	if ($missing !== []) {
+		$fail('could not save the current version of: ' . implode(', ', $missing) . '. Nothing was changed');
+	}
+	$before = Apt::health($config);
+	if ($dry) {
+		$log(sprintf('dry run: %d package(s) saved correctly, snapshot thrown away; install simulated only', count($saved)));
+		$run(['rm', '-rf', '--', $snapDir]);
+		$job['phase'] = 'install';
+		$save();
+		$run(['apt-get', '-s', 'upgrade']);
+		$check($before);
+		$finish();
+		if ($previousJob === null) {
+			unlink($apt->jobFile());
+		} else {
+			Util::writeJson($apt->jobFile(), $previousJob);
+		}
+		exit(0);
+	}
+	Util::writeJson($snapDir . '/manifest.json', ['id' => $job['id'], 'created' => time(), 'packages' => $toSave, 'skipped' => $job['skipped'], 'saved' => $saved, 'health' => $before]);
+	chmod($snapDir . '/manifest.json', 0600);
+	$job['snapshot'] = $job['id'];
+
+	// Keep the last few snapshots and publish what they hold
+	$dirs = glob($apt->snapshotsDir() . '/*', GLOB_ONLYDIR) ?: [];
+	rsort($dirs);
+	foreach (array_slice($dirs, KEEP_SNAPSHOTS) as $old) {
+		$run(['rm', '-rf', '--', $old]);
+	}
+	$index = [];
+	foreach (array_slice($dirs, 0, KEEP_SNAPSHOTS) as $dir) {
+		$m = Util::readJson($dir . '/manifest.json');
+		if (is_array($m)) {
+			$index[] = ['id' => $m['id'], 'created' => $m['created'], 'count' => count($m['packages']), 'packages' => array_column($m['packages'], 'name')];
+		}
+	}
+	Util::writeJson($apt->indexFile(), $index);
+	$log(sprintf('current versions saved: %d package(s)%s', count($saved), $job['skipped'] !== [] ? ', kernel left out: ' . implode(' ', $job['skipped']) : ''));
+
+	$job['phase'] = 'install';
+	$save();
+	if ($run([...$aptGet, 'upgrade']) !== 0) {
+		$job['problems'][] = ['kind' => 'apt', 'name' => 'apt-get upgrade'];
+		$log('apt-get upgrade failed: see above. The saved versions can be put back.');
+	}
+	$check($before);
+	$refresh();
+	$finish();
+	exit(0);
+}
+
+// Rollback
+$snapDir = $apt->snapshotsDir() . '/' . $arg;
+$manifest = Util::readJson($snapDir . '/manifest.json');
+if (!is_array($manifest)) {
+	$fail('snapshot ' . $arg . ' not found');
+}
+$job['snapshot'] = $arg;
+$job['packages'] = $manifest['packages'] ?? [];
+$job['phase'] = 'install';
+$save();
+$debs = [];
+foreach ((array) ($manifest['saved'] ?? []) as $entry) {
+	$path = $snapDir . '/' . basename((string) ($entry['deb'] ?? ''));
+	if (is_file($path)) {
+		$debs[] = $path;
+	}
+}
+if ($debs === []) {
+	$fail('no saved package in snapshot ' . $arg);
+}
+if ($run([...$aptGet, '--allow-downgrades', 'install', ...$debs]) !== 0) {
+	$job['problems'][] = ['kind' => 'apt', 'name' => 'apt-get install'];
+	$log('reinstalling the saved versions failed: see above');
+} else {
+	// Otherwise the nightly upgrades would bring the new versions straight back
+	$names = array_keys((array) $manifest['saved']);
+	$run(['apt-mark', 'hold', ...$names]);
+	Util::writeJson($apt->heldFile(), ['since' => time(), 'snapshot' => $arg, 'packages' => $names]);
+	$log(count($names) . ' package(s) held, until "release" in the dashboard');
+}
+$check((array) ($manifest['health'] ?? ['units' => [], 'containers' => [], 'services' => []]));
+$refresh();
+$finish();
+exit(0);

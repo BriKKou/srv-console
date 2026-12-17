@@ -13,6 +13,7 @@ final class Config {
 		'title'    => 'Home Server',
 		'language' => 'auto',
 		'refresh'  => 15,
+		'refresh_fast' => 5,
 		'data_dir' => '/var/lib/srv-console',
 		'demo'     => false,
 		'services' => [],
@@ -21,6 +22,8 @@ final class Config {
 			'containers' => 'all',
 			'units'      => [],
 			'reboot'     => false,
+			'smart'      => true,
+			'apt'        => false,
 		],
 		'docker' => [
 			'enabled' => true,

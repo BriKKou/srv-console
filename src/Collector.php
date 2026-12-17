@@ -176,6 +176,7 @@ final class Collector {
 				'used'    => (int) $used,
 				'avail'   => (int) $avail,
 				'percent' => $total > 0 ? (int) ceil((int) $used * 100 / $total) : 0,
+				'drives'  => Smart::drives($source),
 			];
 		}
 		return $disks;
@@ -206,7 +207,7 @@ final class Collector {
 		$list = [];
 		foreach ($devices as $d) {
 			$device = (string) ($d['device'] ?? '');
-			if ($device === '' || self::excluded($device, $exclude)) {
+			if ($device === '' || Smart::excluded($device, $exclude)) {
 				continue;
 			}
 			// The scan sometimes reports "scsi" for a SATA drive, which hides its health: try the others
@@ -416,35 +417,6 @@ final class Collector {
 		}
 		foreach ($ignore as $pattern) {
 			if (fnmatch((string) $pattern, $mount)) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	/**
-	 * Match the exclude list against the device path, its /dev/disk/by-id names
-	 * and the model reported by sysfs (no I/O to the drive).
-	 *
-	 * @param list<string> $exclude
-	 */
-	private static function excluded(string $device, array $exclude): bool {
-		if ($exclude === []) {
-			return false;
-		}
-		$names = [$device];
-		$real = realpath($device) ?: $device;
-		foreach (glob('/dev/disk/by-id/*') ?: [] as $link) {
-			if (realpath($link) === $real) {
-				$names[] = basename($link);
-			}
-		}
-		$block = basename($real);
-		$names[] = Util::read('/sys/block/' . $block . '/device/model') ?? '';
-		$names[] = Util::read('/sys/block/' . $block . '/device/vendor') ?? '';
-		$haystack = strtolower(implode(' ', $names));
-		foreach ($exclude as $needle) {
-			if ($needle !== '' && str_contains($haystack, $needle)) {
 				return true;
 			}
 		}

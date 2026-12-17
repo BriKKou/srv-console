@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-const SC_VERSION = '1.0.0';
+const SC_VERSION = '1.2.0';
 
 spl_autoload_register(static function (string $class): void {
 	$prefix = 'SrvConsole\\';

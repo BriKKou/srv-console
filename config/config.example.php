@@ -16,6 +16,10 @@ return [
 	// Seconds between two refreshes of the page (5 minimum).
 	'refresh' => 15,
 
+	// Seconds between two quick refreshes of CPU, memory, temperature and network only
+	// (read from /proc, very cheap). 0 turns it off.
+	'refresh_fast' => 5,
+
 	// Where the collector writes its snapshots.
 	'data_dir' => '/var/lib/srv-console',
 
@@ -29,13 +33,15 @@ return [
 		// ['name' => 'Git', 'port' => 3000, 'url' => 'https://git.example.com', 'container' => 'gitea'],
 	],
 
-	// Restart and reboot buttons. Everything is off until you turn it on here.
+	// Restart, reboot and SMART buttons. Everything is off until you turn it on here.
 	// Read "Actions" in the README first: this is the part that can hurt.
 	'actions' => [
 		'enabled'    => false,
 		'containers' => 'all',   // 'all', or a list such as ['gitea', 'wiki']
 		'units'      => [],      // systemd units, e.g. ['nginx', 'ssh']
 		'reboot'     => false,
+		'smart'      => true,    // SMART button on each disk: full report and short self-test, on request
+		'apt'        => false,   // "update" button of the updates tile: apt upgrade with a way back (needs dpkg-repack)
 	],
 
 	'docker' => [
@@ -55,8 +61,9 @@ return [
 		'enabled' => true,
 		// Fixed list instead of the scan: [['label' => 'Boot SSD', 'device' => '/dev/nvme0', 'type' => 'nvme']]
 		'devices' => [],
-		// Drives to leave alone. Matched, case-insensitively, against the device path,
-		// its /dev/disk/by-id names and the model read from sysfs.
+		// Drives the collector leaves alone (the SMART button still works on them). Matched,
+		// case-insensitively, against the device path, its /dev/disk/by-id names and the model
+		// read from sysfs. Also useful for a drive that should sleep: polling it keeps it awake.
 		'exclude' => [],
 	],
 

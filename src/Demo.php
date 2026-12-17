@@ -43,7 +43,7 @@ final class Demo {
 		return $base->with([
 			'demo'    => true,
 			'title'   => 'Home Server',
-			'actions' => ['enabled' => true, 'containers' => 'all', 'units' => ['nginx', 'ssh'], 'reboot' => true],
+			'actions' => ['enabled' => true, 'containers' => 'all', 'units' => ['nginx', 'ssh'], 'reboot' => true, 'smart' => true, 'apt' => true],
 			'disks'   => ['labels' => ['/' => 'System', '/srv/data' => 'Data', '/mnt/media' => 'Media', '/mnt/backup' => 'Backup disk']],
 			'backup'  => ['status_file' => 'demo', 'max_age_hours' => 48],
 			'images'  => ['status_file' => 'demo'],
@@ -56,14 +56,38 @@ final class Demo {
 	public static function state(Config $base): array {
 		$config = self::config($base);
 		$now = time();
+		$live = self::live($now) + [
+			'services' => array_map(static fn (array $s): array => [
+				'name' => $s[0], 'port' => $s[1], 'url' => $s[2], 'container' => $s[3], 'unit' => $s[4], 'up' => true,
+			], self::SERVICES),
+		];
 		mt_srand(intdiv($now, 15));
 		$jitter = static fn (float $v, float $spread): float => $v + (mt_rand(-100, 100) / 100) * $spread;
+		return self::assembleDemo($config, $live, $now, $jitter);
+	}
 
+	/**
+	 * The quick refresh of the demo.
+	 *
+	 * @return array<string, mixed>
+	 */
+	public static function fast(): array {
+		$now = time();
+		return ['time' => $now] + self::live($now);
+	}
+
+	/**
+	 * CPU, memory and network readings, moving a little every 5 s.
+	 *
+	 * @return array<string, mixed>
+	 */
+	private static function live(int $now): array {
+		mt_srand(intdiv($now, 5));
+		$jitter = static fn (float $v, float $spread): float => $v + (mt_rand(-100, 100) / 100) * $spread;
 		$cores = 12;
 		$avg = [round($jitter(0.84, 0.15), 2), 0.71, 0.66];
 		$traffic = 340_000_000_000 + ($now % 86400) * 230_000;
-
-		$live = [
+		return [
 			'system' => [
 				'hostname'  => 'atlas',
 				'os'        => 'Ubuntu 24.04.1 LTS',
@@ -80,30 +104,34 @@ final class Demo {
 			'network' => [
 				['name' => 'eth0', 'ip' => '192.0.2.10', 'up' => true, 'speed' => 1000, 'rx' => $traffic, 'tx' => (int) ($traffic / 7)],
 			],
-			'services' => array_map(static fn (array $s): array => [
-				'name' => $s[0], 'port' => $s[1], 'url' => $s[2], 'container' => $s[3], 'unit' => $s[4], 'up' => true,
-			], self::SERVICES),
 		];
+	}
 
+	/**
+	 * @param array<string, mixed> $live
+	 * @return array<string, mixed>
+	 */
+	private static function assembleDemo(Config $config, array $live, int $now, callable $jitter): array {
 		$containers = array_map(static fn (array $c): array => [
 			'name' => $c[0], 'state' => 'running', 'health' => $c[4], 'started_at' => $now - $c[3] * 86400 - 3600 * 5,
 			'restarts' => 0, 'image' => $c[1], 'version' => $c[2], 'project' => null,
 			'cpu' => round($jitter($c[5], $c[5] / 3), 2), 'mem' => $c[6] * 1048576,
 		], self::CONTAINERS);
 
-		$disk = static fn (string $mount, string $device, string $fs, float $sizeGib, int $percent): array => [
+		$disk = static fn (string $mount, string $device, string $fs, float $sizeGib, int $percent, string $drive): array => [
 			'mount' => $mount, 'device' => $device, 'fstype' => $fs, 'size' => (int) ($sizeGib * self::GIB),
 			'used' => (int) ($sizeGib * self::GIB * $percent / 100), 'avail' => (int) ($sizeGib * self::GIB * (100 - $percent) / 100), 'percent' => $percent,
+			'drives' => [$drive],
 		];
 
 		$status = [
 			'collected_at' => $now - 20,
 			'docker'       => ['available' => true, 'containers' => $containers],
 			'disks'        => [
-				$disk('/', '/dev/nvme0n1p2', 'ext4', 116, 38),
-				$disk('/srv/data', '/dev/nvme0n1p3', 'ext4', 800, 71),
-				$disk('/mnt/media', '/dev/sda1', 'ext4', 3726, 93),
-				$disk('/mnt/backup', '/dev/sdb1', 'ext4', 465, 22),
+				$disk('/', '/dev/nvme0n1p2', 'ext4', 116, 38, 'nvme0n1'),
+				$disk('/srv/data', '/dev/nvme0n1p3', 'ext4', 800, 71, 'nvme0n1'),
+				$disk('/mnt/media', '/dev/sda1', 'ext4', 3726, 93, 'sda'),
+				$disk('/mnt/backup', '/dev/sdb1', 'ext4', 465, 22, 'sdb'),
 			],
 			'smart' => [
 				['label' => 'Kingston NV2 1TB', 'device' => '/dev/nvme0', 'passed' => true, 'standby' => false, 'temp' => 41, 'hours' => 9120, 'wear' => 4],
@@ -127,7 +155,95 @@ final class Demo {
 			'sessions' => 1,
 		];
 
-		return State::assemble($config, $live, $status);
+		$apt = ['running' => false, 'job' => null, 'held' => 0, 'snapshot' => null];
+		return State::assemble($config, $live, $status, $apt);
+	}
+
+	/**
+	 * Made-up package upgrade plan, matching the three updates of the demo tile.
+	 *
+	 * @return array<string, mixed>
+	 */
+	public static function aptPreview(): array {
+		return [
+			'packages'  => [
+				['name' => 'openssl', 'from' => '3.0.13-0ubuntu3.4', 'to' => '3.0.13-0ubuntu3.5', 'security' => true, 'kernel' => false],
+				['name' => 'libssl3t64', 'from' => '3.0.13-0ubuntu3.4', 'to' => '3.0.13-0ubuntu3.5', 'security' => true, 'kernel' => false],
+				['name' => 'tzdata', 'from' => '2024a-3ubuntu1.1', 'to' => '2025b-0ubuntu0.24.04', 'security' => false, 'kernel' => false],
+			],
+			'kept_back' => [],
+			'docker'    => false,
+			'web'       => false,
+			'error'     => null,
+		];
+	}
+
+	/**
+	 * What the progress endpoint answers in the demo: nothing running, no snapshot.
+	 *
+	 * @return array<string, mixed>
+	 */
+	public static function aptStatus(): array {
+		return ['ok' => true, 'running' => false, 'job' => null, 'log' => [], 'snapshots' => [], 'held' => ['since' => null, 'snapshot' => null, 'packages' => []]];
+	}
+
+	/**
+	 * Made-up SMART report for the dialog. A test "starts" and is reported finished on the next read.
+	 *
+	 * @return array<string, mixed>|null null for a drive the demo doesn't have
+	 */
+	public static function smartReport(string $verb, string $drive): ?array {
+		$attr = static fn (int $id, string $name, int $value, int $worst, int $thresh, string $raw): array => [
+			'id' => $id, 'name' => $name, 'value' => $value, 'worst' => $worst, 'thresh' => $thresh, 'raw' => $raw, 'failed' => false,
+		];
+		$counters = static fn (array $pairs): array => array_map(static fn (string $k, int $v): array => ['key' => $k, 'value' => $v, 'bad' => $v > 0], array_keys($pairs), $pairs);
+		$drives = [
+			'nvme0n1' => [
+				'model' => 'Kingston NV2 1TB', 'serial' => '50026B7686A1C0DE', 'firmware' => 'SBM02103', 'capacity' => 1_000_204_886_016,
+				'protocol' => 'NVMe', 'temp' => 41, 'hours' => 9120, 'cycles' => 214, 'minutes' => null, 'attributes' => [],
+				'counters' => [['key' => 'wear', 'value' => 4, 'bad' => false], ['key' => 'media_errors', 'value' => 0, 'bad' => false], ['key' => 'spare', 'value' => 100, 'bad' => false]],
+				'last' => ['kind' => 'Short', 'result' => 'Completed without error', 'passed' => true, 'hours' => 8904],
+			],
+			'sda' => [
+				'model' => 'WDC WD40EFRX-68N32N0', 'serial' => 'WD-WCC7K0EXAMPLE', 'firmware' => '82.00A82', 'capacity' => 4_000_787_030_016,
+				'protocol' => 'ATA', 'temp' => 37, 'hours' => 31450, 'cycles' => 96, 'minutes' => 2,
+				'counters' => $counters(['reallocated' => 0, 'pending' => 0, 'uncorrectable' => 0, 'crc' => 0]),
+				'attributes' => [
+					$attr(1, 'Raw_Read_Error_Rate', 200, 200, 51, '0'), $attr(5, 'Reallocated_Sector_Ct', 200, 200, 140, '0'),
+					$attr(9, 'Power_On_Hours', 57, 57, 0, '31450'), $attr(12, 'Power_Cycle_Count', 100, 100, 0, '96'),
+					$attr(194, 'Temperature_Celsius', 115, 103, 0, '37'), $attr(197, 'Current_Pending_Sector', 200, 200, 0, '0'),
+					$attr(198, 'Offline_Uncorrectable', 100, 253, 0, '0'), $attr(199, 'UDMA_CRC_Error_Count', 200, 200, 0, '0'),
+				],
+				'last' => ['kind' => 'Short offline', 'result' => 'Completed without error', 'passed' => true, 'hours' => 31281],
+			],
+			'sdb' => [
+				'model' => 'Samsung SSD 870 EVO 500GB', 'serial' => 'S6PXNM0T000000X', 'firmware' => 'SVT02B6Q', 'capacity' => 500_107_862_016,
+				'protocol' => 'ATA', 'temp' => 31, 'hours' => 2210, 'cycles' => 640, 'minutes' => 2,
+				'counters' => $counters(['reallocated' => 0, 'uncorrectable' => 0, 'crc' => 0]),
+				'attributes' => [
+					$attr(5, 'Reallocated_Sector_Ct', 100, 100, 10, '0'), $attr(9, 'Power_On_Hours', 99, 99, 0, '2210'),
+					$attr(12, 'Power_Cycle_Count', 99, 99, 0, '640'), $attr(177, 'Wear_Leveling_Count', 99, 99, 0, '6'),
+					$attr(190, 'Airflow_Temperature_Cel', 69, 52, 0, '31'), $attr(199, 'UDMA_CRC_Error_Count', 100, 100, 0, '0'),
+				],
+				'last' => ['kind' => 'Short offline', 'result' => 'Completed without error', 'passed' => true, 'hours' => 2190],
+			],
+		];
+		$d = $drives[$drive] ?? null;
+		if ($d === null) {
+			return null;
+		}
+		$running = $verb === 'smart-test';
+		return [
+			'drive' => $drive, 'type' => $d['protocol'] === 'NVMe' ? 'nvme' : 'sat', 'available' => true, 'excluded' => false,
+			'model' => $d['model'], 'serial' => $d['serial'], 'firmware' => $d['firmware'], 'capacity' => $d['capacity'],
+			'protocol' => $d['protocol'], 'passed' => true, 'temp' => $d['temp'], 'hours' => $d['hours'], 'cycles' => $d['cycles'],
+			'counters' => $d['counters'],
+			'test' => [
+				'supported' => true, 'running' => $running, 'remaining' => $running ? 90 : null, 'minutes' => $d['minutes'],
+				'last' => $d['last'],
+			],
+			'attributes' => $d['attributes'], 'messages' => [],
+		];
 	}
 
 	/**

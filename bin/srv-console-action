@@ -2,12 +2,19 @@
 <?php
 /**
  * Restarts a container or a systemd unit, applies a waiting image update to a
- * Docker Compose container, or reboots the machine. Called by the web user
- * through sudo; reads only /etc/srv-console/config.php and rechecks every
- * request against what exists right now.
+ * Docker Compose container, reads a drive's SMART report or starts its short
+ * self-test, or reboots the machine. Called by the web user through sudo;
+ * reads only /etc/srv-console/config.php and rechecks every request against
+ * what exists right now.
  *
  * Usage: srv-console-action restart <container|unit>
  *        srv-console-action update <container>
+ *        srv-console-action smart <drive>         (prints the report as JSON)
+ *        srv-console-action smart-test <drive>    (starts a short self-test, prints the report)
+ *        srv-console-action apt-preview now       (prints the planned package upgrade as JSON)
+ *        srv-console-action apt-upgrade now       (starts the upgrade job in the background)
+ *        srv-console-action apt-rollback <id>     (starts putting a snapshot back, in the background)
+ *        srv-console-action apt-release now       (releases the packages held after a rollback)
  *        srv-console-action reboot now
  */
 declare(strict_types=1);
@@ -15,7 +22,9 @@ declare(strict_types=1);
 require dirname(__DIR__) . '/src/bootstrap.php';
 
 use SrvConsole\Actions;
+use SrvConsole\Apt;
 use SrvConsole\Config;
+use SrvConsole\Smart;
 use SrvConsole\Util;
 
 if (PHP_SAPI !== 'cli') {
@@ -50,9 +59,80 @@ if ($verb === 'update') {
 	$pending = is_array($images['available'] ?? null) ? array_map('strval', $images['available']) : [];
 }
 
-$decision = Actions::resolve($config, $verb, $target, $known, $pending);
+$drives = in_array($verb, Actions::SMART_VERBS, true) && Smart::exists($target) ? [$target] : [];
+$apt = new Apt($config);
+$snapshots = [];
+if ($verb === 'apt-rollback') {
+	foreach (glob($apt->snapshotsDir() . '/*/manifest.json') ?: [] as $manifest) {
+		$snapshots[] = basename(dirname($manifest));
+	}
+}
+
+$decision = Actions::resolve($config, $verb, $target, $known, $pending, $drives, $snapshots);
 if (isset($decision['error'])) {
 	$fail($decision['error']);
+}
+
+if (in_array($decision['kind'], Actions::APT_VERBS, true)) {
+	syslog(LOG_NOTICE, sprintf('%s %s (by %s)', $verb, $target, $caller));
+	if ($decision['kind'] === 'apt-preview') {
+		echo json_encode(Apt::preview(), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), "\n";
+		exit(0);
+	}
+	if ($decision['kind'] === 'apt-release') {
+		$held = $apt->held()['packages'];
+		if ($held !== []) {
+			[$out, $err, $code] = Util::run(['apt-mark', 'unhold', ...$held], 60);
+			if ($code !== 0) {
+				$fail(trim($err !== '' ? $err : $out));
+			}
+		}
+		if (is_file($apt->heldFile())) {
+			unlink($apt->heldFile());
+		}
+		echo count($held), " package(s) released\n";
+		exit(0);
+	}
+	if (Apt::running()) {
+		$fail('a package job is already running');
+	}
+	// Its own transient unit: the job outlives this request and a restart of the web server
+	$job = $decision['kind'] === 'apt-upgrade' ? ['upgrade'] : ['rollback', $target];
+	[$out, $err, $code] = Util::run(['systemd-run', '--unit=' . Apt::UNIT, '--collect', '--description=srv-console package job',
+		__DIR__ . '/srv-console-apt', ...$job], 30);
+	if ($code !== 0) {
+		$fail(trim($err !== '' ? $err : $out));
+	}
+	echo "started\n";
+	exit(0);
+}
+
+if ($decision['kind'] === 'smart' || $decision['kind'] === 'smart-test') {
+	$device = '/dev/' . $target;
+	$type = null;
+	foreach ((array) $config->get('smart.devices', []) as $d) {
+		if (is_array($d) && realpath((string) ($d['device'] ?? '')) === realpath($device)) {
+			$type = isset($d['type']) ? (string) $d['type'] : null;
+		}
+	}
+	$excluded = Smart::excluded($device, array_map('strtolower', (array) $config->get('smart.exclude', [])));
+	syslog(LOG_NOTICE, sprintf('%s %s (by %s)', $verb, $target, $caller));
+	$read = Smart::read($target, $type);
+	$report = Smart::summary($target, $read['type'], $read['json'], $excluded);
+	if ($decision['kind'] === 'smart-test' && !$report['test']['running']) {
+		if (!$report['available'] || !$report['test']['supported']) {
+			$fail('this drive does not run self-tests through this connection');
+		}
+		[$out, $err, $code] = Util::run(['smartctl', '-t', 'short', '-d', $read['type'], $device], 60);
+		// Bits 0 and 1 of the exit code: bad command line, or the drive could not be opened
+		if (($code & 3) !== 0 || $code < 0) {
+			$fail(trim($err !== '' ? $err : $out) ?: 'smartctl could not start the test');
+		}
+		$read = Smart::read($target, $read['type']);
+		$report = Smart::summary($target, $read['type'], $read['json'], $excluded);
+	}
+	echo json_encode($report, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), "\n";
+	exit(0);
 }
 
 /**
@@ -89,8 +169,11 @@ if ($code !== 0) {
 	$fail(trim($err !== '' ? $err : $out));
 }
 if ($decision['kind'] === 'update') {
-	// The old image is now unused and untagged; refresh the snapshot so the badge goes away
+	// The old image is now unused and untagged
 	Util::run(['docker', 'image', 'prune', '-f'], 60);
+}
+if ($decision['kind'] !== 'reboot') {
+	// Fresh snapshot, so the page shows the new state right away instead of at the next minute
 	Util::run([__DIR__ . '/srv-console-collect'], 120);
 }
 echo match ($decision['kind']) {

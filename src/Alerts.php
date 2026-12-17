@@ -89,6 +89,18 @@ final class Alerts {
 			}
 		}
 
+		$apt = $state['apt'] ?? null;
+		if (is_array($apt)) {
+			$job = $apt['job'] ?? null;
+			// A system upgrade or rollback from the dashboard that ended badly, in the last week
+			if (is_array($job) && !$apt['running'] && $job['ok'] === false && time() - (int) ($job['finished'] ?? 0) < 7 * 86400) {
+				$add('warn', 'apt_problems', null, ['count' => $job['problems'], 'mode' => $job['mode']]);
+			}
+			if ($apt['held'] > 0) {
+				$add('info', 'apt_held', null, ['count' => $apt['held']]);
+			}
+		}
+
 		$temp = $state['cpu']['temp'] ?? null;
 		if ($temp !== null && $temp >= ($th['temp_warn'] ?? 80)) {
 			$add($temp >= ($th['temp_crit'] ?? 95) ? 'err' : 'warn', 'temp_high', null, ['temp' => $temp]);
